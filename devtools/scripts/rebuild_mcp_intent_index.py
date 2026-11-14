@@ -1,4 +1,4 @@
-# scripts/rebuild_mcp_intent_index.py
+﻿# scripts/rebuild_mcp_intent_index.py
 """手动重建 MCP 意图索引（写 data/mcp_intent_index/）。"""
 import asyncio
 import logging
@@ -21,7 +21,7 @@ async def _main():
     from mcp_client import MCPClientManager, load_mcp_config
     from mcp_client.dynamic_store import load_all_servers
     from backend.routes.mcp import _resolve_command
-    from tools.mcp_intent_index import load_or_build_index
+    from tools.discovery.mcp_intent_index import load_or_build_index
 
     configs = load_mcp_config()
     if not configs:

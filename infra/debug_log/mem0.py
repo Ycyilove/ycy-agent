@@ -69,6 +69,11 @@ _current_task: contextvars.ContextVar[Optional["TaskContext"]] = (
     contextvars.ContextVar("mem0_debug_task", default=None)
 )
 
+# 鈹€鈹€ 浼氳瘽/task 绾?question 璁℃暟 鈹€鈹€
+_question_counters: Dict[tuple, int] = {}
+_counters_lock = threading.Lock()
+
+
 
 @dataclass
 class TaskContext:
@@ -97,10 +102,29 @@ class TaskContext:
 
 # ── API ──
 
+def _slugify(text: str, max_len: int = 32) -> str:
+    if not text:
+        return "empty"
+    s = text.strip().replace("\n", " ").replace("\r", " ")
+    out_chars = []
+    for ch in s:
+        if ch.isalnum() or ch in "_-":
+            out_chars.append(ch)
+        elif "\u4e00" <= ch <= "\u9fff":
+            out_chars.append(ch)
+        else:
+            out_chars.append("-")
+    s = "".join(out_chars).strip("-")
+    if len(s) > max_len:
+        s = s[:max_len].rstrip("-")
+    return s or "empty"
+
+
 def begin_task(
     *,
     session_id: Optional[str],
     task_id: Optional[str],
+    question: str = "",
 ) -> Optional[TaskContext]:
     """开启一个 task 的 mem0 记录。"""
     if not _is_enabled():
@@ -110,7 +134,13 @@ def begin_task(
         sid = session_id or "no-session"
         tid = task_id or "no-task"
 
-        task_dir = _base_dir() / sid / tid
+        with _counters_lock:
+            _qkey = (sid, tid)
+            qidx = _question_counters.get(_qkey, 0) + 1
+            _question_counters[_qkey] = qidx
+        _q_slug = _slugify(question, max_len=32)
+        _question_dir_name = f"question-{qidx:02d}-{_q_slug}"
+        task_dir = _base_dir() / sid / tid / _question_dir_name
         task_dir.mkdir(parents=True, exist_ok=True)
 
         ctx = TaskContext(

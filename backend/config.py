@@ -48,6 +48,10 @@ MODESCOPE_API_KEY = _require_env('MODESCOPE_API_KEY')
 MODESCOPE_BASE_URL = 'https://api-inference.modelscope.cn/v1'
 SILICONFLOW_API_KEY = _require_env('SILICONFLOW_API_KEY')
 SILICONFLOW_BASE_URL = 'https://api.siliconflow.cn/v1'
+
+# Bailian (Aliyun) OpenAI-compatible endpoint
+BAILIAN_API_KEY = os.getenv('BAILIAN_API_KEY', '').strip()
+BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 YUNDU_API_KEY = _require_env('YUNDU_API_KEY')
 YUNDU_BASE_URL = 'https://yundu.lol/v1'
 DEFAULT_MODEL = os.getenv('DEFAULT_MODEL', 'gpt-5.6-luna')

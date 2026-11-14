@@ -1,8 +1,4 @@
-"""
-轻量化持久化会话记忆系统
-为Python AI Agent提供会话历史管理和RAG文件隔离
-基于SQLite，无需额外安装服务
-"""
+"""Lightweight session memory. SQLite backed, no external services."""
 import sqlite3
 import uuid
 import json
@@ -14,11 +10,6 @@ from threading import Lock
 
 
 class SessionMemory:
-    """
-    会话记忆系统核心类
-    支持会话隔离、消息持久化、文件关联、任务持久化
-    """
-
     def __init__(self, db_path: str = "./data/sessions.db"):
         self.db_path = db_path
         self._lock = Lock()
@@ -53,7 +44,6 @@ class SessionMemory:
                         is_active INTEGER DEFAULT 1
                     )
                 """)
-
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS messages (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,7 +55,6 @@ class SessionMemory:
                         FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                     )
                 """)
-
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS session_files (
                         file_id TEXT PRIMARY KEY,
@@ -77,7 +66,6 @@ class SessionMemory:
                         FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                     )
                 """)
-
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS tasks (
                         task_id TEXT PRIMARY KEY,
@@ -95,7 +83,6 @@ class SessionMemory:
                         FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                     )
                 """)
-
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS task_steps (
                         step_id TEXT PRIMARY KEY,
@@ -112,7 +99,6 @@ class SessionMemory:
                         FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
                     )
                 """)
-
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS file_logs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,60 +112,35 @@ class SessionMemory:
                         FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                     )
                 """)
-
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_messages_session
-                    ON messages(session_id, timestamp)
-                """)
-
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_files_session
-                    ON session_files(session_id)
-                """)
-
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_tasks_session
-                    ON tasks(session_id, created_at)
-                """)
-
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_steps_task
-                    ON task_steps(task_id, order_index)
-                """)
-
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_file_logs_session
-                    ON file_logs(session_id, time DESC)
-                """)
-
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_session ON session_files(session_id)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_steps_task ON task_steps(task_id, order_index)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_file_logs_session ON file_logs(session_id, time DESC)")
                 conn.commit()
-                
-                # 启动时把上次进程遗留的 running/waiting 任务标为 interrupted，
-                # 避免前端重载后看到永远"运行中"的僵尸任务。
+
                 cursor.execute(
                     "UPDATE tasks SET status = 'interrupted', updated_at = ? "
                     "WHERE status IN ('running', 'waiting')",
                     (datetime.now().isoformat(),)
                 )
-                cursor.execute(
-                    "UPDATE tasks SET mode = 'agent' "
-                    "WHERE mode IN ('plan','craft','auto')"
-                )
-                cursor.execute(
-                    "UPDATE tasks SET mode = 'ask' "
-                    "WHERE mode IS NULL OR mode = ''"
-                )
+                cursor.execute("UPDATE tasks SET mode = 'agent' WHERE mode IN ('plan','craft','auto')")
+                cursor.execute("UPDATE tasks SET mode = 'ask' WHERE mode IS NULL OR mode = ''")
                 for ddl in (
                     "ALTER TABLE tasks ADD COLUMN stop_reason TEXT",
                     "ALTER TABLE tasks ADD COLUMN stop_detail TEXT",
+                    "ALTER TABLE tasks ADD COLUMN state_json TEXT",
+                    "ALTER TABLE messages ADD COLUMN task_id TEXT",
+                    "ALTER TABLE messages ADD COLUMN turn_id TEXT",
+                    "ALTER TABLE messages ADD COLUMN tool_calls TEXT",
+                    "ALTER TABLE messages ADD COLUMN tool_call_id TEXT",
+                    "ALTER TABLE messages ADD COLUMN tool_name TEXT",
                 ):
                     try:
                         cursor.execute(ddl)
                     except sqlite3.OperationalError:
                         pass
                 conn.commit()
-
-    # ────────── 会话 ──────────
 
     def create_session(self, name: str = "") -> str:
         session_id = str(uuid.uuid4())
@@ -201,10 +162,7 @@ class SessionMemory:
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT session_id FROM sessions WHERE session_id = ?",
-                    (session_id,)
-                )
+                cursor.execute("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
                 if cursor.fetchone():
                     return session_id
                 cursor.execute(
@@ -281,17 +239,25 @@ class SessionMemory:
                 for row in rows
             ]
 
-    # ────────── 消息 ──────────
-
-    def add_message(self, session_id, role, content, file_ids=None):
+    def add_message(self, session_id, role, content, file_ids=None, **extra):
         timestamp = datetime.now().isoformat()
         file_ids_json = json.dumps(file_ids or [])
+        cols = ["session_id", "role", "content", "timestamp", "file_ids"]
+        vals = [session_id, role, content, timestamp, file_ids_json]
+        for _k in ("task_id", "turn_id", "tool_calls", "tool_call_id", "tool_name"):
+            if _k in extra:
+                _v = extra[_k]
+                if _k == "tool_calls" and not isinstance(_v, str):
+                    _v = json.dumps(_v, ensure_ascii=False)
+                cols.append(_k)
+                vals.append(_v)
+        ph = ",".join("?" for _ in cols)
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "INSERT INTO messages (session_id, role, content, timestamp, file_ids) VALUES (?, ?, ?, ?, ?)",
-                    (session_id, role, content, timestamp, file_ids_json)
+                    f"INSERT INTO messages ({','.join(cols)}) VALUES ({ph})",
+                    tuple(vals)
                 )
                 cursor.execute(
                     "UPDATE sessions SET updated_at = ? WHERE session_id = ?",
@@ -320,27 +286,40 @@ class SessionMemory:
             ]
 
     def get_conversation_context(self, session_id, max_messages=20):
-        """返回最近 N 条消息，每条带 timestamp。
-
-        注意：timestamp 是 ISO 字符串，调用方负责格式化。
-        """
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """SELECT role, content, timestamp FROM messages
+                """SELECT role, content, timestamp, task_id, turn_id, tool_calls, tool_call_id, tool_name
+                   FROM messages
                    WHERE session_id = ?
                    ORDER BY timestamp DESC LIMIT ?""",
                 (session_id, max_messages)
             )
             rows = cursor.fetchall()
-            messages = [
-                {
+            def _tc(raw):
+                if not raw:
+                    return []
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return []
+            messages = []
+            for row in reversed(rows):
+                d = {
                     "role": row["role"],
                     "content": row["content"],
                     "timestamp": row["timestamp"],
                 }
-                for row in reversed(rows)
-            ]
+                for _k in ("task_id", "turn_id", "tool_call_id", "tool_name"):
+                    try:
+                        d[_k] = row[_k]
+                    except Exception:
+                        d[_k] = None
+                try:
+                    d["tool_calls"] = _tc(row["tool_calls"])
+                except Exception:
+                    d["tool_calls"] = []
+                messages.append(d)
             return messages
 
     def search_messages(self, session_id, keyword, limit=10):
@@ -364,8 +343,6 @@ class SessionMemory:
                 }
                 for row in rows
             ]
-
-    # ────────── 文件 ──────────
 
     def add_session_file(self, session_id, file_name, file_path=None, file_type=None):
         file_id = str(uuid.uuid4())
@@ -426,18 +403,12 @@ class SessionMemory:
                 "uploaded_at": row["uploaded_at"]
             }
 
-    # ────────── 任务 ──────────
-
     def create_task(self, task: Dict[str, Any]) -> bool:
-        """创建任务。幂等：已存在则不覆盖。"""
         now = datetime.now().isoformat()
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT task_id FROM tasks WHERE task_id = ?",
-                    (task["task_id"],)
-                )
+                cursor.execute("SELECT task_id FROM tasks WHERE task_id = ?", (task["task_id"],))
                 if cursor.fetchone():
                     return False
                 cursor.execute(
@@ -453,8 +424,7 @@ class SessionMemory:
                         json.dumps(task.get("workspace", []), ensure_ascii=False),
                         json.dumps(task.get("skills", []), ensure_ascii=False),
                         json.dumps(task.get("attachments", []), ensure_ascii=False),
-                        now,
-                        now,
+                        now, now,
                     )
                 )
                 conn.commit()
@@ -511,36 +481,26 @@ class SessionMemory:
     def list_tasks(self, session_id: str) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at ASC",
-                (session_id,)
-            )
+            cursor.execute("SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at ASC", (session_id,))
             task_rows = cursor.fetchall()
             if not task_rows:
                 return []
-
             task_ids = [row["task_id"] for row in task_rows]
             placeholders = ",".join("?" for _ in task_ids)
             cursor.execute(
-                f"SELECT * FROM task_steps WHERE task_id IN ({placeholders}) "
-                f"ORDER BY task_id, order_index ASC",
+                f"SELECT * FROM task_steps WHERE task_id IN ({placeholders}) ORDER BY task_id, order_index ASC",
                 task_ids,
             )
-            steps_by_task: Dict[str, List[Dict[str, Any]]] = {
-                tid: [] for tid in task_ids
-            }
+            steps_by_task: Dict[str, List[Dict[str, Any]]] = {tid: [] for tid in task_ids}
             for step_row in cursor.fetchall():
-                steps_by_task[step_row["task_id"]].append(
-                    self._step_row_to_dict(step_row)
-                )
-
+                steps_by_task[step_row["task_id"]].append(self._step_row_to_dict(step_row))
             tasks = []
             for row in task_rows:
                 task = self._task_row_to_dict(row)
                 task["steps"] = steps_by_task.get(task["task_id"], [])
                 tasks.append(task)
             return tasks
-            
+
     def delete_task(self, task_id: str) -> bool:
         with self._lock:
             with self._get_connection() as conn:
@@ -550,38 +510,26 @@ class SessionMemory:
                 return cursor.rowcount > 0
 
     def upsert_step(self, task_id: str, step: Dict[str, Any]) -> bool:
-        """插入或更新步骤。已存在则合并字段。
-
-        用 SQLite 的 INSERT ... ON CONFLICT 避免 SELECT-then-INSERT 竞态。
-        """
         now = datetime.now().isoformat()
         step_id = step.get("id")
         if not step_id:
             return False
-
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-
-                # 分配 order_index：只在首次插入时生效；
-                # 已存在时，excluded.order_index 不会被 UPDATE SET 采用。
                 cursor.execute(
-                    "SELECT COALESCE(MAX(order_index), -1) + 1 "
-                    "FROM task_steps WHERE task_id = ?",
+                    "SELECT COALESCE(MAX(order_index), -1) + 1 FROM task_steps WHERE task_id = ?",
                     (task_id,)
                 )
                 next_order = cursor.fetchone()[0]
-
                 approval_json = (
                     json.dumps(step["approval"], ensure_ascii=False)
                     if step.get("approval") is not None else None
                 )
-
                 cursor.execute(
                     """
                     INSERT INTO task_steps
-                        (step_id, task_id, kind, label, status, path, log,
-                         approval, order_index, created_at, updated_at)
+                        (step_id, task_id, kind, label, status, path, log, approval, order_index, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(step_id) DO UPDATE SET
                         kind = excluded.kind,
@@ -593,48 +541,69 @@ class SessionMemory:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        step_id,
-                        task_id,
+                        step_id, task_id,
                         step.get("kind", "think"),
                         step.get("label", ""),
                         step.get("status", "pending"),
                         step.get("path"),
                         step.get("log"),
                         approval_json,
-                        next_order,
-                        now,
-                        now,
+                        next_order, now, now,
                     )
                 )
                 conn.commit()
                 return True
 
-    # ────────── 文件操作日志 ──────────
+    def get_task_snapshot(self, task_id: str) -> Optional[dict]:
+        if not task_id:
+            return None
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT state_json FROM tasks WHERE task_id = ?", (task_id,)
+            )
+            row = cursor.fetchone()
+        if not row or not row["state_json"]:
+            return None
+        try:
+            return json.loads(row["state_json"])
+        except Exception:
+            return None
+    def update_task_snapshot(self, task_id: str, snapshot: dict) -> bool:
+        if not task_id or not isinstance(snapshot, dict):
+            return False
+        now = datetime.now().isoformat()
+        payload = json.dumps(snapshot, ensure_ascii=False, default=str)
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("ALTER TABLE tasks ADD COLUMN state_json TEXT")
+                except sqlite3.OperationalError:
+                    pass
+                cursor.execute(
+                    "UPDATE tasks SET state_json = ?, updated_at = ? WHERE task_id = ?",
+                    (payload, now, task_id),
+                )
+                conn.commit()
+                return cursor.rowcount > 0
 
     def add_file_log(self, session_id: str, entry: Dict[str, Any]) -> bool:
-        """追加一条文件操作记录。
-
-        entry 结构（跟 SSE file_log 事件一致）：
-            {id, action, path, time, status}
-        """
         if not session_id or not entry:
             return False
         log_id = entry.get("id")
         if not log_id:
             return False
-
         now = datetime.now().isoformat()
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                # 用 INSERT OR IGNORE：log_id 重复时静默跳过
                 cursor.execute(
                     """INSERT OR IGNORE INTO file_logs
                     (session_id, log_id, action, path, status, time, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        session_id,
-                        log_id,
+                        session_id, log_id,
                         entry.get("action", ""),
                         entry.get("path", ""),
                         entry.get("status", ""),
@@ -643,8 +612,6 @@ class SessionMemory:
                     )
                 )
                 conn.commit()
-
-                # 清理：每 session 只保留最近 500 条
                 cursor.execute(
                     """DELETE FROM file_logs
                     WHERE session_id = ?
@@ -659,10 +626,7 @@ class SessionMemory:
                 conn.commit()
                 return cursor.rowcount >= 0
 
-    def list_file_logs(
-        self, session_id: str, limit: int = 200
-    ) -> List[Dict[str, Any]]:
-        """列出某会话的文件操作记录（按时间倒序）。"""
+    def list_file_logs(self, session_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         if not session_id:
             return []
         with self._get_connection() as conn:
@@ -686,8 +650,6 @@ class SessionMemory:
                 }
                 for row in rows
             ]
-
-    # ────────── 内部工具 ──────────
 
     @staticmethod
     def _task_row_to_dict(row) -> Dict[str, Any]:
@@ -727,7 +689,6 @@ class SessionMemory:
         }
 
 
-# 全局单例
 _memory_instance: Optional[SessionMemory] = None
 _memory_lock = Lock()
 

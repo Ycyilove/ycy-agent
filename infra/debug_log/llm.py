@@ -126,6 +126,9 @@ class TurnContext:
     json_path: Path = None
     dirty: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+    question_slug: str = ""
+    question_index: int = 0
+    turn_slug: str = ""
 
     def next_index(self) -> int:
         self.counter += 1
@@ -146,6 +149,7 @@ def _slugify(text: str, max_len: int = 32) -> str:
 
 # ── 会话级 turn 计数 ──
 
+_question_counters: Dict[tuple, int] = {}
 _turn_counters: Dict[tuple, int] = {}
 _counters_lock = threading.Lock()
 
@@ -166,13 +170,16 @@ def begin_turn(
         key = (sid, tid)
         with _counters_lock:
             idx = _turn_counters.get(key, 0) + 1
+            qidx = _question_counters.get(key, 0) + 1
+            _question_counters[key] = qidx
             _turn_counters[key] = idx
 
         turn_id = f"turn-{idx:02d}"
-        slug = _slugify(question)
-        dir_name = f"{turn_id}-ask-{slug}"
+        q_slug = _slugify(question)
+        question_dir_name = f"question-{qidx:02d}-{q_slug}"
+        turn_dir_name = f"{turn_id}-{q_slug}"
 
-        turn_dir = _base_dir() / sid / tid / dir_name
+        turn_dir = _base_dir() / sid / tid / question_dir_name / turn_dir_name
         turn_dir.mkdir(parents=True, exist_ok=True)
 
         jsonl_path = turn_dir / "all-calls.jsonl"
@@ -185,6 +192,9 @@ def begin_turn(
             turn_index=idx,
             question=question,
             turn_dir=turn_dir,
+            question_slug=q_slug,
+            question_index=qidx,
+            turn_slug=q_slug,
             jsonl_path=jsonl_path,
             json_path=json_path,
         )
@@ -211,6 +221,7 @@ def begin_turn(
                 "task_id": tid,
                 "turn_id": turn_id,
                 "turn_index": idx,
+                "question_index": qidx,
                 "question": question,
                 "started_at": datetime.now().isoformat(),
                 "steps": [],
@@ -225,7 +236,7 @@ def begin_turn(
         _current_turn.set(ctx)
         logger.info(
             "[dsh][llm-debug] turn started: %s / %s / %s",
-            sid, tid, dir_name,
+            sid, tid, question_dir_name, turn_dir_name,
         )
         return ctx
 
@@ -312,6 +323,7 @@ def _build_call_record(
         "response": _truncate(response),
         "error": error,
         "extra": extra or None,
+        "usage": (extra or {}).get("usage") if extra else None,
     }
 
 
@@ -408,7 +420,7 @@ def dump_llm_call(
         kind_part = kind
         if tool_name:
             kind_part = f"{kind}-{tool_name}"
-        filename = f"{idx:02d}-{kind_part}.json"
+        filename = f"llm-call-{idx:02d}-{kind_part}.json"
         path = ctx.turn_dir / filename
 
         record = _build_call_record(

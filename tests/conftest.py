@@ -52,3 +52,38 @@ def fake_session():
     """纯内存 FakeSession，供 e2e / 审批 / 工具执行测试用。"""
     from tests.fakes import FakeSession
     return FakeSession()
+
+# ---------------------------------------------------------------------
+# Phase 5c: ensure ConfigPort is injected in tests (production injects it
+# via boot_all -> wire_ports; tests bypass boot_all).
+# ---------------------------------------------------------------------
+@pytest.fixture(scope="session", autouse=True)
+def _inject_config_port():
+    from core import ports
+
+    if ports.get_config() is None:
+        try:
+            from bootstrap.ports import ConfigSnapshot
+            ports.set_config(ConfigSnapshot.from_backend_config())
+        except Exception:
+            from types import SimpleNamespace
+            ports.set_config(SimpleNamespace(
+                DEFAULT_MODEL="test-model",
+                LOCAL_MODEL_CONFIG=None,
+                MODESCOPE_API_KEY="",
+                MODESCOPE_BASE_URL="",
+                SILICONFLOW_API_KEY="",
+                SILICONFLOW_BASE_URL="",
+                YUNDU_API_KEY="",
+                YUNDU_BASE_URL="",
+                MODEL_SOURCE="online",
+                RAG_EMBEDDING_MODEL="BAAI/bge-small-zh-v1.5",
+                LANGFUSE_ENABLED=False,
+                LANGFUSE_PUBLIC_KEY="",
+                LANGFUSE_SECRET_KEY="",
+                LANGFUSE_HOST="",
+                SANDBOX_BACKEND="local",
+                E2B_API_KEY="",
+                E2B_TEMPLATE="base",
+            ))
+    yield

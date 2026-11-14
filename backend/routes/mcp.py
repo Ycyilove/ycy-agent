@@ -1,4 +1,4 @@
-"""MCP 管理路由。
+﻿"""MCP 管理路由。
 
 manager 是从 app 注入的 MCPManagerProxy：
     - connect / disconnect / discover / refresh 走 worker task，安全
@@ -18,6 +18,7 @@ from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field
 
 from mcp_client.config import MCPServerConfig
+from tools.discovery.mcp_registry import make_register, make_unregister, unregister_dynamic_tool
 from mcp_client.dynamic_store import (
     save_server,
     delete_server,
@@ -158,11 +159,11 @@ def _config_to_mapping(config: MCPServerConfig) -> dict:
     }
 
 
-def _unregister_tools(manager: Any, agent: Any, name: str) -> None:
-    """反注册某个 server 在 ToolAgent 里注册过的所有工具。"""
+def _unregister_tools(manager: Any, registry: Any, name: str) -> None:
+    """Unregister all tools a server registered."""
     for tool_name in list(manager.server_tool_names.get(name, set())):
         try:
-            agent.unregister_dynamic_tool(tool_name)
+            unregister_dynamic_tool(tool_name, registry=registry)
         except Exception:
             logger.warning("反注册工具失败: %s", tool_name)
     manager.server_tool_names.pop(name, None)
@@ -251,7 +252,7 @@ async def _precheck_stdio(command: str, args: list) -> Optional[str]:
 
 async def _connect_and_discover(
     manager: Any,
-    agent: Any,
+    registry: Any,
     name: str,
 ) -> None:
     """连接并发现工具。失败时清理已注册的配置和连接。"""
@@ -259,8 +260,8 @@ async def _connect_and_discover(
         await manager.connect(name)
         await manager.discover(
             name,
-            agent.register_dynamic_tool,
-            agent.unregister_dynamic_tool,
+            make_register(registry, manager),
+            make_unregister(registry),
         )
     except Exception:
         try:
@@ -277,7 +278,7 @@ async def _connect_and_discover(
 
 def create_mcp_router(
     mcp_manager_provider: Callable[[], Any],
-    agent_provider: Callable[[], Any],
+    registry_provider: Callable[[], Any],
 ) -> APIRouter:
     router = APIRouter()
 
@@ -293,7 +294,7 @@ def create_mcp_router(
         try:
             # MCP server 变更后，后台增量刷新语义索引（不再调旧的 capability index）
             try:
-                from tools.mcp_discovery import schedule_intent_index_refresh
+                from tools.discovery.mcp_discovery import schedule_intent_index_refresh
                 schedule_intent_index_refresh()
             except Exception:
                 logger.exception(
@@ -357,10 +358,10 @@ def create_mcp_router(
             raise HTTPException(status_code=400, detail=f"配置无效: {exc}") from exc
 
         manager.register_config(config)
-        agent = agent_provider()
+        registry = registry_provider()
 
         try:
-            await _connect_and_discover(manager, agent, name)
+            await _connect_and_discover(manager, registry, name)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"连接失败: {exc}") from exc
 
@@ -457,7 +458,7 @@ def create_mcp_router(
 
         # 注册 + 连接
         manager.register_config(config)
-        agent = agent_provider()
+        registry = registry_provider()
 
         if not config.enabled:
             manager.statuses.setdefault(name, {}).update(
@@ -473,7 +474,7 @@ def create_mcp_router(
             }
 
         try:
-            await _connect_and_discover(manager, agent, name)
+            await _connect_and_discover(manager, registry, name)
         except Exception as exc:
             logger.exception("连接 MCP 失败: %s", name)
             # 连接失败：工具未注册，不触发重建
@@ -504,8 +505,8 @@ def create_mcp_router(
         if not manager.has_server(name):
             raise HTTPException(status_code=404, detail=f"MCP 不存在: {name}")
 
-        agent = agent_provider()
-        _unregister_tools(manager, agent, name)
+        registry = registry_provider()
+        _unregister_tools(manager, registry, name)
 
         try:
             await manager.disconnect(name)
@@ -539,10 +540,10 @@ def create_mcp_router(
         else:
             want_enabled = not current
 
-        agent = agent_provider()
+        registry = registry_provider()
 
         if not want_enabled:
-            _unregister_tools(manager, agent, name)
+            _unregister_tools(manager, registry, name)
             try:
                 await manager.disconnect(name)
             except Exception:
@@ -560,7 +561,7 @@ def create_mcp_router(
 
         manager.statuses[name].update({"status": "configured", "enabled": True})
         try:
-            await _connect_and_discover(manager, agent, name)
+            await _connect_and_discover(manager, registry, name)
         except Exception as exc:
             manager.statuses[name].update(
                 {"status": "error", "error": str(exc), "enabled": True}
@@ -580,6 +581,7 @@ def create_mcp_router(
     @router.post("/api/mcp/reload")
     async def reload_mcp_configs():
         manager = mcp_manager_provider()
+        registry = registry_provider()
         if manager is None:
             logger.warning("[dsh][mcp] reload skipped: manager not initialized")
             return {"status": "disabled", "added": [], "removed": [], "changed": []}
@@ -604,10 +606,10 @@ def create_mcp_router(
             if old.transport != new.transport or old.url != new.url:
                 changed.add(name)
 
-        agent = agent_provider()
+        registry = registry_provider()
 
         for name in removed | changed:
-            _unregister_tools(manager, agent, name)
+            _unregister_tools(manager, registry, name)
             try:
                 await manager.disconnect(name)
             except Exception:
@@ -626,8 +628,8 @@ def create_mcp_router(
                 await manager.connect(name)
                 await manager.discover(
                     name,
-                    agent.register_dynamic_tool,
-                    agent.unregister_dynamic_tool,
+                    make_register(registry, manager),
+                    make_unregister(registry),
                 )
             except Exception:
                 logger.exception("连接 MCP 失败: %s", name)
@@ -659,12 +661,12 @@ def create_mcp_router(
         if not manager.has_server(server_name):
             raise HTTPException(status_code=404, detail=f"MCP 不存在: {server_name}")
 
-        agent = agent_provider()
+        registry = registry_provider()
         try:
             await manager.refresh(
                 server_name,
-                agent.register_dynamic_tool,
-                agent.unregister_dynamic_tool,
+                make_register(registry, manager),
+                make_unregister(registry),
             )
             return {"status": "success", "servers": manager.status()}
         except Exception as exc:

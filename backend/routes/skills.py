@@ -1,4 +1,4 @@
-"""技能（Skills）管理路由。"""
+﻿"""技能（Skills）管理路由。"""
 from __future__ import annotations
 import json
 import traceback
@@ -6,16 +6,16 @@ from typing import Any, Callable, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException
 
-from tools.skills.loader import (
+from tools.discovery.skills.loader import (
     list_skill_definitions, get_skill, save_skill, delete_skill,
     reload_skills,
 )
-from tools.skills.types import SkillDefinition
-from tools.skills.session_skills import (
+from tools.discovery.skills.types import SkillDefinition
+from tools.discovery.skills.session_skills import (
     get_enabled_skill_ids, set_enabled_skill_ids,
 )
 
-def create_skills_router(agent_provider: Callable[[], Any]) -> APIRouter:
+def create_skills_router() -> APIRouter:
     router = APIRouter()
 
     @router.get("/api/skills")

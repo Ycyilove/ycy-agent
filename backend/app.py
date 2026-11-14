@@ -1,4 +1,4 @@
-"""LangChain 后端服务模块 —— 应用装配层。
+﻿"""LangChain 后端服务模块 —— 应用装配层。
 
 集成 LLM 调用封装、RAG 知识库、Agent 工具调用、Chains 工作流。
 支持 ModelScope API（兼容 OpenAI 格式）和本地模型加载。
@@ -42,7 +42,6 @@ from backend.config import (
 
 # ── B9-b：7 个 factory 从 backend.deps 取 ──
 from .deps import (
-    get_tool_agent,
     get_tool_shortlister,
     get_local_rag_service,
     get_agent_task_service,
@@ -52,7 +51,6 @@ from .deps import (
 from . import deps
 from core.memory.session import get_session_memory
 from infra.observability import init_langfuse
-from infra.sandbox import close_backend as close_sandbox_backend
 from core.memory.mem0_layer import init_mem0
 from infra.lazy_loader import (
     register_lazy_module,
@@ -61,7 +59,7 @@ from infra.lazy_loader import (
     preload_all_in_background,
     get_all_module_status,
 )
-from tools.mcp_intent_index import load_or_build_index
+from tools.discovery.mcp_intent_index import load_or_build_index
 
 # ── 注册重模块为惰性加载 ──
 
@@ -85,7 +83,8 @@ register_lazy_module(
 
 import tools.loader
 from tools.tools_def import knowledge as knowledge_tools
-from tools.agent import ToolAgent, IntentAnalysis, ToolCallRequest, ToolCallResult
+from tools.discovery.mcp_registry import make_register, make_unregister
+from tools import get_registry
 
 from rag import DocumentParserFactory, ResourceManager, TextChunker, FAISSVectorStore
 from mcp_client import MCPClientManager, load_mcp_config
@@ -117,10 +116,26 @@ from backend.routes.trash import create_trash_router
 from backend.routes.resource import create_resource_router
 
 
+import os as _os
+from logging.handlers import TimedRotatingFileHandler as _TRFH
+
+_LOG_DIR = _os.path.join(str(_PROJECT_ROOT), "logs", "backend")
+_os.makedirs(_LOG_DIR, exist_ok=True)
+_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+
+_file_handler = _TRFH(
+    _os.path.join(_LOG_DIR, "backend.log"),
+    when="midnight",
+    backupCount=14,
+    encoding="utf-8",
+)
+_file_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
+    handlers=[_file_handler, _console_handler],
 )
 logger = logging.getLogger(__name__)
 
@@ -158,9 +173,9 @@ async def app_lifespan(_app: FastAPI):
     await worker.start()
     proxy = MCPManagerProxy(worker, real_manager)
 
-    agent = get_tool_agent()
-    agent.set_mcp_client_manager(proxy)
-
+    registry = get_registry()
+    register_fn = make_register(registry, proxy)
+    unregister_fn = make_unregister(registry)
     if configs:
         from backend.routes.mcp import _resolve_command
         filtered = []
@@ -175,31 +190,28 @@ async def app_lifespan(_app: FastAPI):
             filtered.append(c)
         try:
             await proxy.start(
-                agent.register_dynamic_tool,
-                agent.unregister_dynamic_tool,
+                register_fn,
+                unregister_fn,
             )
         except Exception:
             logger.exception("MCP 客户端初始化失败")
 
-    deps.mcp_worker = worker
-    deps.mcp_client_manager = proxy
 
     # ── 2. 其余全部交给 boot_all ──
     from bootstrap.startup import boot_all, shutdown_all
-    await boot_all(
-        get_tool_agent=get_tool_agent,
+    runtime = await boot_all(
         get_llm=get_llm,
         get_local_rag_service=get_local_rag_service,
         get_tool_shortlister=get_tool_shortlister,
         mcp_client_manager=proxy,
     )
+    runtime.mcp_worker = worker
+    app.state.runtime = runtime
 
     try:
         yield
     finally:
-        await shutdown_all(mcp_worker=worker)
-        deps.mcp_worker = None
-        deps.mcp_client_manager = None
+        await shutdown_all(runtime=runtime)
 
 app = FastAPI(title="LLM API 服务", lifespan=app_lifespan)
 
@@ -245,12 +257,12 @@ app.include_router(create_agent_router(get_agent_task_service, get_session_memor
 app.include_router(create_resource_router())
 
 # ── Capabilities（工具 + 技能 + MCP）──
-app.include_router(create_tools_router(get_tool_agent))
-app.include_router(create_skills_router(get_tool_agent))
+app.include_router(create_tools_router(get_registry))
+app.include_router(create_skills_router())
 app.include_router(
     create_mcp_router(
-        mcp_manager_provider=lambda: deps.mcp_client_manager,
-        agent_provider=get_tool_agent,
+        mcp_manager_provider=lambda: (deps.get_runtime().mcp_proxy if deps.get_runtime() else None),
+        registry_provider=get_registry,
     )
 )
 

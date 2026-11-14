@@ -1,19 +1,10 @@
-"""全局单例 + 7 个 factory（B9-a）。
-
-从 backend/app.py 提取：
-    - _rss()
-    - 8 个全局变量（tool_agent / mcp_client_manager / ...）
-    - 7 个 factory（get_tool_agent / get_llm / ...）
-
-app.py 保留 FastAPI + CORS + include_router + app_lifespan（B9-b 缩为 1 行调 boot_all）。
-"""
+﻿"""Global factories, now backed by core.runtime.Runtime."""
 from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Callable, Optional
-
-import psutil
+import threading
+from typing import Optional
 
 from backend.config import (
     ALLOWED_CORS_ORIGINS,
@@ -26,7 +17,6 @@ from backend.config import (
     SILICONFLOW_BASE_URL,
 )
 import tools.loader
-from tools.agent import ToolAgent
 from mcp_client import MCPClientManager
 from mcp_client.worker import MCPWorker, MCPManagerProxy
 from core.task.service import AgentTaskService
@@ -40,104 +30,150 @@ from core.llm.provider import (
     ModelScopeLLM as LLMService,
     MultimodalClient as MultimodalService,
 )
+from core.runtime import Runtime, get_runtime, set_runtime
 from rag import LocalRAGService
 
 logger = logging.getLogger(__name__)
 
-
-# ═══════════════════════════════════════════════════════════
-# 全局单例
-# ═══════════════════════════════════════════════════════════
-def _rss():
-    return psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024
-
-# ─────────────────────────────────────────────────────────────
-# 全局单例
-
-tool_agent: Optional[ToolAgent] = None
-mcp_client_manager: Optional[MCPManagerProxy] = None
-mcp_worker: Optional[MCPWorker] = None
-agent_task_service: Optional[AgentTaskService] = None
-tool_shortlister = None
-local_rag_service = None
-llm_instance = None
-multimodal_client = None
-
-
-# ═══════════════════════════════════════════════════════════
-# 7 个 factory
-# ═══════════════════════════════════════════════════════════
-def get_tool_agent() -> ToolAgent:
-    """获取工具 Agent 实例（延迟初始化）。"""
-    global tool_agent
-    if tool_agent is None:
-        tools.loader.load_all_tools()
-        tool_agent = ToolAgent()
-    return tool_agent
+_lock = threading.Lock()
+_agent_task_service: Optional[AgentTaskService] = None
+_task_engine = None
+_approvals = None
+_task_engine_lock = threading.Lock()
 
 
 def get_tool_shortlister():
-    """获取工具筛选器（延迟初始化）。失败返回 None。"""
-    global tool_shortlister
-    if tool_shortlister is None:
-        try:
-            from tools.orchestration.tool_shortlister import ToolShortlister
-            tool_shortlister = ToolShortlister(
-                top_k=8,
-                min_score=0.10,
-                min_keep=3,
-            )
-            logger.info("[boot] ToolShortlister created")
-        except Exception:
-            logger.exception("[boot] ToolShortlister 创建失败")
-            tool_shortlister = None
-    return tool_shortlister
+    return None
 
 
 def get_local_rag_service():
-    """获取本地 RAG 服务实例。"""
-    global local_rag_service
-    if local_rag_service is None:
-        local_rag_service = LocalRAGService()
-    return local_rag_service
+    r = get_runtime()
+    if r is not None and r.rag is not None:
+        return r.rag
+    global _fallback_rag
+    try:
+        _fallback_rag
+    except NameError:
+        _fallback_rag = None
+    if _fallback_rag is None:
+        with _lock:
+            if _fallback_rag is None:
+                _fallback_rag = LocalRAGService()
+    return _fallback_rag
 
 
 def get_agent_task_service() -> AgentTaskService:
-    """获取工作台任务编排器（不提前加载模型依赖）。"""
-    global agent_task_service
-    if agent_task_service is None:
-        from tools.orchestrator import AgentOrchestrator
-
-        def _orchestrator_factory():
-            return AgentOrchestrator(
-                agent_provider=get_tool_agent,
-                llm_provider=get_llm,
-                max_steps=10,
-                shortlister_provider=get_tool_shortlister,
-            )
-
-        agent_task_service = AgentTaskService(
-            agent_provider=get_tool_agent,
-            llm_provider=get_llm,
-            multimodal_provider=get_multimodal_client,
-            session_provider=get_session_memory,
-            rag_provider=get_local_rag_service,
-            orchestrator_provider=_orchestrator_factory,
-        )
-    return agent_task_service
+    global _agent_task_service
+    if _agent_task_service is None:
+        with _lock:
+            if _agent_task_service is None:
+                _agent_task_service = AgentTaskService(
+                    agent_provider=None,
+                    llm_provider=get_llm,
+                    multimodal_provider=get_multimodal_client,
+                    session_provider=get_session_memory,
+                    rag_provider=get_local_rag_service,
+                    orchestrator_provider=None,
+                )
+    return _agent_task_service
 
 
 def get_llm():
-    """延迟获取 LLM 实例。"""
-    global llm_instance
-    if llm_instance is None:
-        llm_instance = LLMService()
-    return llm_instance
+    r = get_runtime()
+    if r is not None and r.llm is not None:
+        return r.llm
+    global _fallback_llm
+    try:
+        _fallback_llm
+    except NameError:
+        _fallback_llm = None
+    if _fallback_llm is None:
+        with _lock:
+            if _fallback_llm is None:
+                _fallback_llm = LLMService()
+    return _fallback_llm
 
 
 def get_multimodal_client():
-    """延迟获取多模态客户端。"""
-    global multimodal_client
-    if multimodal_client is None:
-        multimodal_client = MultimodalService()
-    return multimodal_client
+    r = get_runtime()
+    if r is not None and r.multimodal is not None:
+        return r.multimodal
+    global _fallback_mm
+    try:
+        _fallback_mm
+    except NameError:
+        _fallback_mm = None
+    if _fallback_mm is None:
+        with _lock:
+            if _fallback_mm is None:
+                _fallback_mm = MultimodalService()
+    return _fallback_mm
+
+
+def get_task_engine():
+    global _task_engine
+    if _task_engine is not None:
+        return _task_engine
+    with _task_engine_lock:
+        if _task_engine is not None:
+            return _task_engine
+        from core.task.engine import TaskEngine
+        from core.task.decider import Decider
+        from core.task.executor import Executor
+        from core.task.recorder import StepRecorder
+        from core.task.verifier import NullVerifier
+        from core.tools.execution import (
+            ExecutionGateway, DefaultPolicyEvaluator,
+            SqliteApprovalCoordinator, RegistryToolInvoker,
+        )
+        from tools import get_registry, to_openai_tools
+
+        global _approvals
+        if _approvals is None:
+            _approvals = SqliteApprovalCoordinator()
+        approvals = _approvals
+
+        def _url_checker(url):
+            try:
+                from tools.builtin.net.fetch import _check_url_safety
+                return _check_url_safety(url)
+            except Exception:
+                return None
+
+        policy = DefaultPolicyEvaluator(
+            registry_provider=get_registry,
+            url_checker=_url_checker,
+            always_grant=approvals.is_always_allowed,
+        )
+        invoker = RegistryToolInvoker(
+            registry_provider=get_registry,
+            mcp_manager_provider=lambda: (get_runtime().mcp_proxy if get_runtime() else None),
+        )
+        gateway = ExecutionGateway(policy=policy, approvals=approvals, invoker=invoker)
+
+        def _tools_schema(ctx):
+            allowed = {"safe"} if ctx.mode == "ask" else {"safe", "medium", "high"}
+            return to_openai_tools(get_registry(), allowed_danger_levels=allowed)
+
+        decider = Decider(get_llm(), tools_schema_provider=_tools_schema)
+        from core.memory import mem0_layer as _mem0
+        executor = Executor(
+            gateway, session_provider=get_session_memory,
+            approvals=approvals, memory_writer=_mem0,
+        )
+        recorder = StepRecorder(get_session_memory)
+        verifier = NullVerifier()
+
+        _task_engine = TaskEngine(
+            decider=decider, executor=executor,
+            recorder=recorder, verifier=verifier, max_steps=15,
+        )
+        return _task_engine
+
+
+def get_approvals():
+    global _approvals
+    if _approvals is None:
+        from core.tools.execution import SqliteApprovalCoordinator
+        _approvals = SqliteApprovalCoordinator()
+    return _approvals

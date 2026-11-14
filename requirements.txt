@@ -52,8 +52,6 @@ mcp>=2.0.0,<3.0.0
 # Langfuse 可观测性
 langfuse>=2.0.0
 
-# E2B 沙箱
-e2b-code-interpreter>=1.0.0
 
 # Mem0 结构化记忆
 mem0ai>=0.1.0
@@ -62,3 +60,5 @@ qdrant-client>=1.7.0
 python-dotenv>=1.0.0
 
 docling-core>=2.0.0
+reportlab>=4.0
+python-pptx>=0.6

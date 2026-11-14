@@ -15,7 +15,7 @@ import pytest
 
 from mcp_client.manager import MCPClientManager
 from rag.structure.field_classifier import FieldSchema
-from tools.semantics import (
+from tools.discovery.semantics import (
     infer_essential_when,
     essential_from_capability_tags,
 )
@@ -85,8 +85,8 @@ class TestEssentialInfer:
         ("create_word", "Create a Word document", (), ["generate", "document"]),
         ("create_excel", "Create an Excel spreadsheet", (), ["generate", "spreadsheet"]),
         ("render_document", "Render a document to PDF", (), ["generate", "pdf"]),
-        ("read_pdf_text", "Read text from a PDF file", (), ["read", "pdf"]),
-        ("read_docx_text", "Read paragraphs from a Word doc", (), ["read", "document"]),
+        ("read_pdf", "Read text from a PDF file", (), ["read", "pdf"]),
+        ("read_docx", "Read paragraphs from a Word doc", (), ["read", "document"]),
         ("write_docx", "Write paragraphs to a Word document", (), ["generate", "document"]),
         # 转换工具不应 generate
         ("pdf_to_excel", "Convert PDF tables to Excel", ("convert", "pdf", "excel"), []),

@@ -1,4 +1,4 @@
-"""Trash（回收站）HTTP 路由。"""
+﻿"""Trash（回收站）HTTP 路由。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from tools.tools_def.file import (
+from tools.builtin.fs.file import (
     list_trash,
     restore_from_trash,
     purge_from_trash,

@@ -112,6 +112,29 @@ def _is_write_tool(tool_name: str) -> bool:
     return any(h in lower for h in _WRITE_TOOL_HINTS)
 
 
+
+
+_MEANINGLESS_INTENT_KEYWORDS = frozenset({
+    "ok", "yes", "no", "sure", "continue", "go on", "next",
+    "\u597d", "\u597d\u7684", "\u884c", "\u53ef\u4ee5", "\u7ee7\u7eed", "\u55ef",
+    "\u662f", "\u4e0d\u662f", "\u5bf9", "\u4e0d\u5bf9", "\u8c22\u8c22", "\u611f\u8c22",
+    "\u6536\u5230", "\u660e\u767d", "\u61c2\u4e86",
+})
+
+
+def _is_meaningful_intent(text: str) -> bool:
+    if not text:
+        return False
+    s = text.strip()
+    if len(s) < 10:
+        return False
+    if s.lower() in _MEANINGLESS_INTENT_KEYWORDS:
+        return False
+    if not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in s):
+        return False
+    return True
+
+
 def _extract_paths_from_text(text: str) -> List[str]:
     if not text:
         return []
@@ -145,23 +168,25 @@ def _extract_paths_from_params(tool_name: str, params: Dict[str, Any]) -> List[s
 
 
 def _extract_paths_from_result(result: Any) -> List[str]:
-    """从工具返回值里抽路径（dict / str）。"""
+    """Extract paths from tool result. Only trust structured path keys.
+
+    Security note - do not scan free-text values such as message or
+    output. They may contain user-controlled paths that would pollute
+    long-term memory.
+    """
     if result is None:
         return []
-    if isinstance(result, str):
-        return _extract_paths_from_text(result)
-    if isinstance(result, dict):
-        paths: List[str] = []
-        for key, value in result.items():
-            if not isinstance(value, str):
-                continue
-            if key.lower() in {"new_path", "path", "file_path", "output_path"}:
-                paths.append(value.strip())
-            elif _is_write_tool(str(key)) or key.lower() in {"message", "output"}:
-                paths.extend(_extract_paths_from_text(value))
-        return paths
-    return []
-
+    if not isinstance(result, dict):
+        return []
+    paths: List[str] = []
+    for key, value in result.items():
+        if not isinstance(value, str):
+            continue
+        if key.lower() in {"new_path", "path", "file_path", "output_path"}:
+            v = value.strip()
+            if v:
+                paths.append(v)
+    return paths
 
 def _dedup(paths: List[str]) -> List[str]:
     seen = set()
@@ -198,10 +223,11 @@ def _build_config() -> Dict[str, Any]:
         os.path.dirname(os.path.dirname(__file__))
     )
     # B12 改：用 RAG_EMBEDDING_MODEL（bge-small-zh-v1.5），与 RAG 同模型
-    try:
-        from backend.config import RAG_EMBEDDING_MODEL as _embed_model
-    except ImportError:
-        _embed_model = "BAAI/bge-small-zh-v1.5"
+    _cfg = ports.get_config()
+    _embed_model = (
+        getattr(_cfg, "RAG_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
+        if _cfg is not None else "BAAI/bge-small-zh-v1.5"
+    )
     _mini_name = _embed_model
     _local_snap = resolve_local_model_dir(_mini_name) or _mini_name
     hf_cache = os.path.join(project_root, "models")
@@ -331,7 +357,7 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
             _enabled, _memory is not None,
         )
         record_skip(
-            reason="mem0_disabled" if not _enabled else "memory_none",
+            reason="disabled" if not _enabled else "memory_none",
             tool_name=None,
             params={"fact_type": fact_type, "fact": (fact or "")[:200]},
         )
@@ -342,7 +368,7 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
             session_id, fact,
         )
         record_skip(
-            reason="empty_session_or_fact",
+            reason="not_writable",
             tool_name=None,
             params={"fact_type": fact_type, "fact": (fact or "")[:200]},
         )
@@ -360,7 +386,7 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
                         fact_type, fact[:120],
                     )
                     record_skip(
-                        reason="duplicate_fact",
+                        reason="duplicate",
                         tool_name=None,
                         params={"fact_type": fact_type, "fact": fact[:200]},
                     )
@@ -416,16 +442,16 @@ def remember_tool_success(
     origin 必须由调用方从工具元数据显式传入，不能默认 builtin。
     """
     if not _enabled:
-        record_skip(reason="mem0_disabled", tool_name=tool_name, params=params)
+        record_skip(reason="disabled", tool_name=tool_name, params=params)
         return
     if not session_id:
-        record_skip(reason="no_session", tool_name=tool_name, params=params)
+        record_skip(reason="not_writable", tool_name=tool_name, params=params)
         return
 
     # ── origin 过滤：外部 MCP 不写 ──
     if origin not in _MEM0_WRITABLE_ORIGINS:
         record_skip(
-            reason="origin_not_writable", tool_name=tool_name,
+            reason="not_writable", tool_name=tool_name,
             params={"origin": origin, **dict(params or {})},
         )
         return
@@ -435,7 +461,10 @@ def remember_tool_success(
         params_paths = _extract_paths_from_params(tool_name, params)
         result_paths = _extract_paths_from_result(result)
         for p in _dedup(params_paths + result_paths):
-            _add_fact(session_id, p, "file_modified")
+            if tool_name in ("delete_file", "remove_file"):
+                _add_fact(session_id, "[DELETED] " + p, "file_deleted")
+            else:
+                _add_fact(session_id, p, "file_modified")
         return
 
     # 读类：只记参数里明确出现的路径
@@ -452,7 +481,7 @@ def remember_user_message(session_id: str, message: str) -> None:
     """
     if not _enabled or not session_id or not message:
         record_skip(
-            reason="remember_user_message_skipped",
+            reason="disabled",
             tool_name=None,
             params={
                 "enabled": _enabled,
@@ -536,6 +565,8 @@ def recall_file_paths(session_id: str, limit: int = 5) -> List[str]:
     out: List[str] = []
     seen = set()
     for t in texts:
+        if t.startswith("[DELETED] "):
+            continue
         if t in seen:
             continue
         seen.add(t)
@@ -555,7 +586,7 @@ def recall_recent_facts(session_id: str, limit: int = 8) -> List[str]:
     """
     if not _enabled or _memory is None or not session_id:
         record_skip(
-            reason="recall_recent_facts_skipped",
+            reason="disabled",
             tool_name=None,
             params={"enabled": _enabled, "has_session": bool(session_id)},
         )
@@ -587,10 +618,14 @@ def recall_recent_facts(session_id: str, limit: int = 8) -> List[str]:
     import re as _re
     for t in texts:
         if t in seen:
+            if t.startswith("[DELETED] "):
+                continue
             continue
         seen.add(t)
         is_path = bool(_re.match(r"^[A-Za-z]:[\\/]|^/", t))
         if not is_path:
+            if len(t) < 10:
+                continue
             if intent_count >= 1:
                 continue
             intent_count += 1
@@ -622,4 +657,3 @@ def shutdown() -> None:
         logger.info("[mem0] shutdown complete")
     except Exception:
         logger.exception("[mem0] shutdown failed")
-

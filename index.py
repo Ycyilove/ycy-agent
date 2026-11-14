@@ -1,4 +1,4 @@
-"""离线意图索引 + 在线检索。
+﻿"""离线意图索引 + 在线检索。
 
 索引文件：data/capability_index/{faiss.index, records.json}
 每条 record 带 intent_features（domain/action/freshness）+ provenance。
@@ -29,7 +29,7 @@ class CapabilityIndex:
         """现有工具是否覆盖 frame。用 tools 的 tags 判断。"""
         if frame.domain == "unknown":
             return False
-        from tools.semantics.tags import get_intent_tags
+        from tools.discovery.semantics.tags import get_intent_tags
         want_action = frame.action
         for name in tools:
             tags = get_intent_tags(name)

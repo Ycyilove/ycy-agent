@@ -22,7 +22,7 @@ def _resolve_workspace_paths(paths: List[str]) -> List[str]:
     规则：
         1. 必须是非空绝对路径（Windows: C:/... 或 /...；Unix: /...）
         2. 相对路径 → 400
-        3. 不做白名单校验——安全由 SecurityGateway 的写操作审批兜底
+        3. 不做白名单校验——安全由 DefaultPolicyEvaluator 的写操作审批兜底
     """
     resolved: List[str] = []
     for raw in paths or []:

@@ -1,4 +1,4 @@
-"""Persistent MCP client sessions and dynamic ToolAgent registration."""
+﻿"""Persistent MCP client sessions and dynamic ToolAgent registration."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class MCPToolSpec:
 
 
 class MCPClientManager:
-    """Connect to configured servers and expose their tools to ToolAgent."""
+    """Connect to configured servers and expose their tools to the tool registry."""
 
     def __init__(self, configs: List[MCPServerConfig]):
         self.configs = {config.name: config for config in configs}
@@ -464,7 +464,7 @@ class MCPClientManager:
             if not _caps:
                 _caps = tuple(getattr(config, "capability_tags", ()) or ())
             try:
-                from tools.semantics import infer_essential_when
+                from tools.discovery.semantics import infer_essential_when
                 _essential = infer_essential_when(
                     tool.name or "",
                     tool.description or "",
@@ -766,6 +766,32 @@ class MCPClientManager:
             #   - 连接已从 self.connections 移除，后续 call_tool 会
             #     因为 "MCP 服务未连接" 而快速失败，不会用死连接
             try:
+                # ── Windows 强杀底层子进程（cmd/node） ──
+                try:
+                    import psutil
+                    config = self.configs.get(server_name)
+                    if config and config.command:
+                        cmd_name = config.command.lower()
+                        if cmd_name.endswith(".exe"):
+                            cmd_name = cmd_name[:-4]
+                        args_str = " ".join(config.args or []).lower()
+
+                        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+                            try:
+                                cmdline = " ".join(proc.info['cmdline'] or []).lower()
+                                # 匹配条件：命令行包含 server 特征，且不是 python 自身
+                                if 'python' in (proc.info['name'] or '').lower():
+                                    continue
+                                if cmd_name in cmdline or (args_str and args_str in cmdline):
+                                    logger.info("[dsh][mcp] killing child %s (pid=%s) for %s", proc.info['name'], proc.pid, server_name)
+                                    proc.kill()
+                            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                                pass
+                except ImportError:
+                    pass
+                except Exception:
+                    logger.exception("[dsh][mcp] kill process tree failed")
+
                 await asyncio.wait_for(
                     connection.stack.aclose(), timeout=5.0,
                 )

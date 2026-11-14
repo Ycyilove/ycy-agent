@@ -1,6 +1,6 @@
 """反向兜底搜索：模型承认信息缺失时，走 core.ports.SearchPort 补一次。
 
-B3 起不再直接 import tools.mcp_discovery，改为走端口：
+B3 起不再直接 import tools.discovery.mcp_discovery，改为走端口：
     - SearchPort 已注入 → 调 search_web
     - 未注入 → 返回 None，answer_stream 跳过兜底（不抛错）
 """
