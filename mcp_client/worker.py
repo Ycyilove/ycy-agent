@@ -80,24 +80,30 @@ class MCPWorker:
         if self._task is None:
             return
 
-        # 1) 尽量优雅：发 __stop__ 让 worker 自己 close 所有连接。
-        #    硬超时 8s，避免 worker 正在处理长 connect 时排队等太久。
+        # 1) 发 __stop__ 让 worker 自己 close 所有连接。
+        #    硬超时 30s，给 close 足够时间（disconnect 并发 5s/个）。
+        #    用 _queue.put 直接，不调 self.call（避免 done() 竞态）。
         try:
-            await asyncio.wait_for(self.call("__stop__"), timeout=8.0)
+            future = asyncio.get_running_loop().create_future()
+            await asyncio.wait_for(
+                self._queue.put(("__stop__", (), {}, future)),
+                timeout=5.0,
+            )
+            await asyncio.wait_for(future, timeout=30.0)
         except asyncio.TimeoutError:
             logger.warning(
-                "[dsh][mcp] worker stop: __stop__ did not complete in 8s, "
+                "[dsh][mcp] worker stop: __stop__ did not complete in 30s, "
                 "forcing cancel"
             )
         except Exception:
             logger.exception("停止 MCP worker 失败")
 
-        # 2) 等 worker task 退出，硬超时 5s。
+        # 2) 等 worker task 退出，硬超时 10s。
         try:
-            await asyncio.wait_for(self._task, timeout=5.0)
+            await asyncio.wait_for(self._task, timeout=10.0)
         except asyncio.TimeoutError:
             logger.warning(
-                "[dsh][mcp] worker task did not exit in 5s, cancelling"
+                "[dsh][mcp] worker task did not exit in 10s, cancelling"
             )
             self._task.cancel()
             try:
@@ -108,8 +114,7 @@ class MCPWorker:
             logger.warning("[dsh][mcp] worker task 退出异常（忽略）: %r", e)
 
         self._task = None
-        await asyncio.sleep(0)   # 让 event loop 处理残留的 cancel scope 回调
-
+        await asyncio.sleep(0)
 
 class MCPManagerProxy:
     """MCPClientManager 的代理。

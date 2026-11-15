@@ -82,7 +82,7 @@ register_lazy_module(
 # ── 业务模块 import ──
 
 import tools.loader
-from tools.tools_def import knowledge as knowledge_tools
+from tools.builtin import knowledge as knowledge_tools
 from tools.discovery.mcp_registry import make_register, make_unregister
 from tools import get_registry
 

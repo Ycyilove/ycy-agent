@@ -1,4 +1,4 @@
-﻿"""Persistent MCP client sessions and dynamic ToolAgent registration."""
+"""Persistent MCP client sessions and dynamic ToolAgent registration."""
 
 from __future__ import annotations
 
@@ -267,10 +267,9 @@ class MCPClientManager:
                 "[dsh][mcp] _connect_once cancelled: %s (%s)",
                 config.name, error,
             )
-            try:
-                await stack.aclose()
-            except BaseException:
-                pass
+            # 不 aclose：cancel scope 可能跨 task，aclose 会抛
+            # "Attempted to exit cancel scope in a different task"。
+            # 资源由 disconnect 统一处理。
             raise RuntimeError(
                 f"MCP 连接被内部取消（通常是连接失败）：{error}"
             ) from error
@@ -290,30 +289,30 @@ class MCPClientManager:
         # 防止 mcp SDK 内部某些步骤（DNS/TLS/task group）不受 AsyncClient timeout 约束。
         per_attempt_timeout = max(config.connect_timeout + 10, 25.0)
 
+        import anyio
+
         for attempt in range(config.retries + 1):
             try:
-                connection = await asyncio.wait_for(
-                    self._connect_once(config),
-                    timeout=per_attempt_timeout,
-                )
+                with anyio.move_on_after(per_attempt_timeout) as scope:
+                    connection = await self._connect_once(config)
+                if scope.cancel_called:
+                    last_error = RuntimeError(
+                        f"MCP 连接整体超时 ({per_attempt_timeout}s) "
+                        f"于第 {attempt + 1} 次尝试"
+                    )
+                    logger.warning(
+                        "[dsh][mcp] connect %s attempt %d/%d hard timeout after %.1fs",
+                        server_name, attempt + 1, config.retries + 1,
+                        per_attempt_timeout,
+                    )
+                    if attempt < config.retries:
+                        await asyncio.sleep(2 ** attempt)
+                    continue
                 self.connections[server_name] = connection
                 self.statuses[server_name].update(
                     {"status": "connected", "error": None}
                 )
                 return
-
-            except asyncio.TimeoutError:
-                last_error = RuntimeError(
-                    f"MCP 连接整体超时 ({per_attempt_timeout}s) "
-                    f"于第 {attempt + 1} 次尝试"
-                )
-                logger.warning(
-                    "[dsh][mcp] connect %s attempt %d/%d hard timeout after %.1fs",
-                    server_name, attempt + 1, config.retries + 1,
-                    per_attempt_timeout,
-                )
-                if attempt < config.retries:
-                    await asyncio.sleep(2 ** attempt)
 
             except (OSError, TimeoutError, ConnectionError, RuntimeError) as error:
                 last_error = error
@@ -819,11 +818,18 @@ class MCPClientManager:
         self.statuses.get(server_name, {}).update({"status": "disconnected"})
 
     async def close(self) -> None:
-        # 并发断开所有 server，避免串行 5s × N 超时（worker stop 的 8s 超时不够）
+        # 并发断开所有 server，每个 disconnect 10s 硬超时
         if not self.connections:
             return
+        async def _disconnect_one(name):
+            try:
+                await asyncio.wait_for(self.disconnect(name), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[dsh][mcp] close: disconnect %s timed out (10s)", name,
+                )
         await asyncio.gather(
-            *(self.disconnect(name) for name in list(self.connections)),
+            *(_disconnect_one(name) for name in list(self.connections)),
             return_exceptions=True,
         )
 

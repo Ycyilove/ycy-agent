@@ -29,7 +29,7 @@ class MCPServerConfig:
     # 与 header_env 的区别：header_env 是「header名 -> 本机环境变量名」，
     # headers 是「header名 -> 值本身」。两者会合并，headers 优先。
     headers: Dict[str, str] = field(default_factory=dict)
-    connect_timeout: float = 10.0
+    connect_timeout: float = 30.0
     call_timeout: float = 30.0
     retries: int = 2
     enabled: bool = True
@@ -79,7 +79,7 @@ class MCPServerConfig:
                 str(k): str(v)
                 for k, v in (value.get("headers") or {}).items()
             },
-            connect_timeout=max(0.1, float(value.get("connect_timeout", 10))),
+            connect_timeout=max(0.1, float(value.get("connect_timeout", 30))),
             call_timeout=max(0.1, float(value.get("call_timeout", 30))),
             retries=max(0, int(value.get("retries", 2))),
             enabled=bool(value.get("enabled", True)),
