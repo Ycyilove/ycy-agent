@@ -33,6 +33,95 @@ class IngestService:
         self.chunker = rag.chunker
         self._schema = rag._schema
         self._extractor = rag._extractor
+    @staticmethod
+    def _detect_file_type(filename: str) -> str:
+        """§1：扩展名 → 解析类型。默认 .pdf。"""
+        return os.path.splitext(filename)[1] or ".pdf"
+
+    @staticmethod
+    def _build_metadata(
+        docling_chunks,
+        contextual_texts,
+        parser,
+        document_id: str,
+        filename: str,
+    ):
+        """§4：索引文本 + 元数据组装。返回 (indexed_texts, metadata)。"""
+        indexed_texts = []
+        metadata = []
+        for i, dc in enumerate(docling_chunks):
+            original = clean_cn_spaces(dc.text)
+
+            headings = list(getattr(dc.meta, "headings", None) or [])
+            headings = [clean_heading(h) for h in headings]
+            heading_levels = list(getattr(dc.meta, "heading_levels", None) or [])
+            page_numbers = list(getattr(dc.meta, "page_numbers", None) or [])
+
+            breadcrumb = ""
+            if headings:
+                breadcrumb = " > ".join(headings) + "\n"
+
+            if (
+                contextual_texts is not None
+                and i < len(contextual_texts)
+                and contextual_texts[i]
+            ):
+                enriched = breadcrumb + contextual_texts[i]
+            else:
+                enriched = parser.get_enriched_text(dc)
+                if breadcrumb and not enriched.startswith(headings[0]):
+                    enriched = breadcrumb + enriched
+
+            if not enriched or not enriched.strip():
+                continue
+            enriched = clean_cn_spaces(enriched)
+
+            indexed_texts.append(enriched)
+            metadata.append({
+                "chunk_id": uuid.uuid4().hex,
+                "document_id": document_id,
+                "source_filename": filename,
+                "headings": headings,
+                "page_numbers": page_numbers,
+                "original_text": original,
+                "has_contextual": bool(
+                    contextual_texts is not None
+                    and i < len(contextual_texts)
+                    and contextual_texts[i]
+                ),
+                "heading_levels": heading_levels,
+            })
+        return indexed_texts, metadata
+
+    @staticmethod
+    def _assign_resource_ids(metadata: list, resources: list) -> None:
+        """§5：按页分配 resource_ids（原地修改 metadata）。"""
+        page_to_rids: Dict[int, List[str]] = {}
+        no_page_rids: List[str] = []
+        for r in resources:
+            if r.page_no is None:
+                no_page_rids.append(r.id)
+            else:
+                page_to_rids.setdefault(r.page_no, []).append(r.id)
+
+        for m in metadata:
+            chunk_pages = m.get("page_numbers") or []
+            if chunk_pages:
+                allowed = set()
+                for p in chunk_pages:
+                    if isinstance(p, int):
+                        allowed.update({p - 1, p, p + 1})
+                chunk_rids: List[str] = []
+                for pg in allowed:
+                    chunk_rids.extend(page_to_rids.get(pg, []))
+                chunk_rids.extend(no_page_rids)
+                seen = set()
+                m["resource_ids"] = [
+                    rid for rid in chunk_rids
+                    if not (rid in seen or seen.add(rid))
+                ]
+            else:
+                m["resource_ids"] = []
     def add_file(self, file_content: bytes, filename: str) -> Dict:
         """解析文件 → Docling 层级解析 → HybridChunker 切块 → 索引。"""
         import tempfile
@@ -46,7 +135,7 @@ class IngestService:
                 return {'status': 'warning', 'message': f'文件 {filename} 已存在，跳过添加'}
 
             # ── 1. 写入临时文件（Docling 需要磁盘路径）──
-            ext = os.path.splitext(filename)[1] or ".pdf"
+            ext = self._detect_file_type(filename)
             fd, tmp_path = tempfile.mkstemp(suffix=ext, prefix="rag_")
             with os.fdopen(fd, "wb") as f:
                 f.write(file_content)
@@ -123,52 +212,9 @@ class IngestService:
                 contextual_texts = None
 
             # ── 3. 提取索引文本 + 元数据 ──
-            indexed_texts = []
-            metadata = []
-            for i, dc in enumerate(docling_chunks):
-                original = clean_cn_spaces(dc.text)
-
-                headings = list(getattr(dc.meta, "headings", None) or [])
-                headings = [clean_heading(h) for h in headings]
-                heading_levels = list(getattr(dc.meta, "heading_levels", None) or [])
-                page_numbers = list(getattr(dc.meta, "page_numbers", None) or [])
-
-                # 强制构建 Breadcrumb，防止 Contextual 分支覆盖
-                breadcrumb = ""
-                if headings:
-                    breadcrumb = " > ".join(headings) + "\n"
-
-                if (
-                    contextual_texts is not None
-                    and i < len(contextual_texts)
-                    and contextual_texts[i]
-                ):
-                    # 摘要 + 纠正后的上下文前缀
-                    enriched = breadcrumb + contextual_texts[i]
-                else:
-                    enriched = parser.get_enriched_text(dc)
-                    if breadcrumb and not enriched.startswith(headings[0]):
-                        enriched = breadcrumb + enriched
-
-                if not enriched or not enriched.strip():
-                    continue
-                enriched = clean_cn_spaces(enriched)
-
-                indexed_texts.append(enriched)
-                metadata.append({
-                    'chunk_id': uuid.uuid4().hex,
-                    'document_id': document_id,
-                    'source_filename': filename,
-                    'headings': headings,
-                    'page_numbers': page_numbers,
-                    'original_text': original,
-                    'has_contextual': bool(
-                        contextual_texts is not None
-                        and i < len(contextual_texts)
-                        and contextual_texts[i]
-                    ),
-                    'heading_levels': heading_levels,
-                })
+            indexed_texts, metadata = self._build_metadata(
+                docling_chunks, contextual_texts, parser, document_id, filename,
+            )
 
             if not indexed_texts:
                 return {'status': 'error', 'message': 'Docling 切块后内容为空'}
@@ -221,38 +267,8 @@ class IngestService:
             resources_ingested = True
             resource_ids = [r.id for r in resources]
 
-            # ── 按页分配 resource_ids：每个 chunk 只关联自己页码覆盖的资源 ──
-            # 建立 page_no -> [resource_id] 映射
-            page_to_rids: Dict[int, List[str]] = {}
-            no_page_rids: List[str] = []
-            for r in resources:
-                if r.page_no is None:
-                    no_page_rids.append(r.id)
-                else:
-                    page_to_rids.setdefault(r.page_no, []).append(r.id)
-
-            for m in metadata:
-                chunk_pages = m.get("page_numbers") or []
-                if chunk_pages:
-                    # chunk 有页码 → 只取覆盖页的资源（±1 容差）
-                    allowed = set()
-                    for p in chunk_pages:
-                        if isinstance(p, int):
-                            allowed.update({p - 1, p, p + 1})
-                    chunk_rids: List[str] = []
-                    for pg in allowed:
-                        chunk_rids.extend(page_to_rids.get(pg, []))
-                    # 无页码的资源（附件类）也带上
-                    chunk_rids.extend(no_page_rids)
-                    # 去重保序
-                    seen = set()
-                    m['resource_ids'] = [
-                        rid for rid in chunk_rids
-                        if not (rid in seen or seen.add(rid))
-                    ]
-                else:
-                    # chunk 无页码 → 不写 resource_ids，让 source_filename 兜底
-                    m['resource_ids'] = []
+            # ── 按页分配 resource_ids ──
+            self._assign_resource_ids(metadata, resources)
 
             # ── 5. 写入向量库（用 enriched 文本）──
             result = self.vector_store.add_documents(
