@@ -135,32 +135,6 @@ def _looks_like_heading(
     return False
 
 
-def has_text_layer(pdf_path: str, min_chars_per_page: int = 50) -> bool:
-    """判断 PDF 是否有文本层。
-
-    逐页统计字符数，平均每页低于阈值视为扫描件。
-    """
-    import fitz
-
-    doc = fitz.open(pdf_path)
-    try:
-        total_pages = len(doc)
-        if total_pages == 0:
-            return False
-
-        total_chars = 0
-        for page in doc:
-            total_chars += len(page.get_text().strip())
-
-        avg = total_chars / total_pages
-        logger.info(
-            "[dsh][fastpdf] 文本层检查: %d 页, 平均 %.0f 字符/页 → %s",
-            total_pages, avg, "有文本层" if avg >= min_chars_per_page else "扫描件",
-        )
-        return avg >= min_chars_per_page
-    finally:
-        doc.close()
-
 
 def extract_tables(pdf_path: str) -> List[dict]:
     """用 PyMuPDF 的 find_tables() 识别表格。
