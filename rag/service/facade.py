@@ -82,6 +82,23 @@ class LocalRAGService:
         # ── 4 个协作类（B14-2 只建 ingest，B14-3 建其余 3 个）──
         from .ingest import IngestService
         self.ingest = IngestService(self)
+    def _get_search_svc(self):
+        if not hasattr(self, "_search_svc"):
+            from .search import SearchService
+            self._search_svc = SearchService(self)
+        return self._search_svc
+
+    def _get_answer_svc(self):
+        if not hasattr(self, "_answer_svc"):
+            from .answer import AnswerService
+            self._answer_svc = AnswerService(self)
+        return self._answer_svc
+
+    def _get_lifecycle_svc(self):
+        if not hasattr(self, "_lifecycle_svc"):
+            from .lifecycle import LifecycleService
+            self._lifecycle_svc = LifecycleService(self)
+        return self._lifecycle_svc
 
     def _schema_dictionary(self) -> Dict[str, str]:
         out: Dict[str, str] = {}

@@ -27,6 +27,53 @@ class SearchService:
 
     def __init__(self, rag):
         self.rag = rag
+    @staticmethod
+    def _normalize_query(query: str) -> str:
+        """NFKC 归一化 + 清理中英文空格。"""
+        try:
+            import unicodedata
+            query = unicodedata.normalize("NFKC", query or "")
+        except Exception:
+            pass
+        return clean_cn_spaces(query)
+
+    def _try_record(self, query: str, top_k: int):
+        """record 模式尝试。返回 (docs, fallback_warning)。"""
+        record_docs = self._record_search(query, top_k)
+        if record_docs:
+            return record_docs, None
+        logger.info("[dsh][rag] record 模式空召回，fallback 到 flat 检索")
+        return None, {
+            "type": "record_empty_fallback",
+            "message": "record 模式未命中结构化记录，已降级为 flat 检索",
+        }
+
+    def _rewrite_query(self, query: str) -> str:
+        """query 改写，带超时降级。失败返回原 query。"""
+        try:
+            from backend.config import (
+                RAG_QUERY_REWRITE_ENABLED,
+                RAG_QUERY_REWRITE_TIMEOUT,
+            )
+            if not RAG_QUERY_REWRITE_ENABLED:
+                return query
+            from .query_rewriter import get_query_rewriter
+            import concurrent.futures
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                future = ex.submit(get_query_rewriter().rewrite, query)
+                return future.result(timeout=RAG_QUERY_REWRITE_TIMEOUT)
+            except concurrent.futures.TimeoutError:
+                logger.warning(
+                    "[dsh][rag] query 改写超时(%ss)，用原 query",
+                    RAG_QUERY_REWRITE_TIMEOUT,
+                )
+                return query
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.exception("[dsh][rag] query 改写失败，用原 query")
+            return query
         self.vector_store = rag.vector_store
         self.bm25_store = rag.bm25_store
         self.record_store = rag.record_store
@@ -64,47 +111,11 @@ class SearchService:
 
         fallback_warning = None
         if mode == "record" or (mode == "auto" and self._should_use_record(query)):
-            record_docs = self._record_search(query, top_k)
+            record_docs, fallback_warning = self._try_record(query, top_k)
             if record_docs:
                 return record_docs
-            logger.info("[dsh][rag] record 模式空召回，fallback 到 flat 检索")
-            fallback_warning = {
-                "type": "record_empty_fallback",
-                "message": "record 模式未命中结构化记录，已降级为 flat 检索",
-            }
 
-        # 1. query 改写（带超时降级）
-        effective_query = query
-        if rewrite:
-            try:
-                from backend.config import (
-                    RAG_QUERY_REWRITE_ENABLED,
-                    RAG_QUERY_REWRITE_TIMEOUT,
-                )
-                if RAG_QUERY_REWRITE_ENABLED:
-                    from .query_rewriter import get_query_rewriter
-                    import concurrent.futures
-
-                    # 不能用 with：__exit__ 会 shutdown(wait=True)，
-                    # 超时后仍会阻塞到改写跑完，超时形同虚设。
-                    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                    try:
-                        future = ex.submit(
-                            get_query_rewriter().rewrite, query
-                        )
-                        effective_query = future.result(
-                            timeout=RAG_QUERY_REWRITE_TIMEOUT
-                        )
-                    except concurrent.futures.TimeoutError:
-                        logger.warning(
-                            "[dsh][rag] query 改写超时(%ss)，用原 query",
-                            RAG_QUERY_REWRITE_TIMEOUT,
-                        )
-                        effective_query = query
-                    finally:
-                        ex.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                logger.exception("[dsh][rag] query 改写失败，用原 query")
+        effective_query = self._rewrite_query(query) if rewrite else query
 
         import time as _time
         _t_search0 = _time.perf_counter()

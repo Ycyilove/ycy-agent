@@ -73,3 +73,8 @@ Thumbs.db
 .pytest_tmp/
 # 重构验收测试（保留）
 !devtools/test_refactor.py
+
+# refactor backups
+.refactor_*
+refactor_t*.ps1
+
