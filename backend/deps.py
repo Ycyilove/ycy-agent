@@ -1,4 +1,4 @@
-﻿"""Global factories, now backed by core.runtime.Runtime."""
+"""Global factories, now backed by core.runtime.Runtime."""
 from __future__ import annotations
 
 import logging
@@ -121,7 +121,7 @@ def get_task_engine():
         from core.task.decider import Decider
         from core.task.executor import Executor
         from core.task.recorder import StepRecorder
-        from core.task.verifier import NullVerifier
+        from core.task.verifier import ArtifactVerifier
         from core.tools.execution import (
             ExecutionGateway, DefaultPolicyEvaluator,
             SqliteApprovalCoordinator, RegistryToolInvoker,
@@ -162,7 +162,7 @@ def get_task_engine():
             approvals=approvals, memory_writer=_mem0,
         )
         recorder = StepRecorder(get_session_memory)
-        verifier = NullVerifier()
+        verifier = ArtifactVerifier()
 
         _task_engine = TaskEngine(
             decider=decider, executor=executor,

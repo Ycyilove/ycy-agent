@@ -1,4 +1,4 @@
-﻿"""Wire ports at startup. No dynamic __getattr__ forwarding."""
+"""Wire ports at startup. No dynamic __getattr__ forwarding."""
 from __future__ import annotations
 import logging
 from dataclasses import dataclass

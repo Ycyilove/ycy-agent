@@ -50,6 +50,7 @@ class RunContext:
     pending: Optional[PendingTool] = None
     failures: List[FailureRecord] = field(default_factory=list)
     turn_id: str = "1"
+    _last_outcome: Any = field(default=None, repr=False, compare=False)
 
     def snapshot(self) -> dict:
         return {

@@ -518,10 +518,6 @@ class AgentTaskService:
         try:
             async for evt in engine.run(ctx):
                 d = evt.to_sse_dict()
-                if d.get("type") == "step":
-                    self._persist_step(task_id, d["step"])
-                elif d.get("type") == "done":
-                    self._persist_task_status(task_id, d.get("task_status") or "done")
                 yield "data: " + json.dumps(d, ensure_ascii=False, default=str) + "\n\n"
         finally:
             _tr.set_task_context("")
@@ -585,10 +581,6 @@ class AgentTaskService:
         try:
             async for evt in engine.resume(ctx, grant):
                 d = evt.to_sse_dict()
-                if d.get("type") == "step":
-                    self._persist_step(task_id, d["step"])
-                elif d.get("type") == "done":
-                    self._persist_task_status(task_id, d.get("task_status") or "done")
                 yield "data: " + json.dumps(d, ensure_ascii=False, default=str) + "\n\n"
         finally:
             _tr.set_task_context("")

@@ -1,4 +1,4 @@
-﻿"""Boot / shutdown. Now returns a Runtime instance."""
+"""Boot / shutdown. Now returns a Runtime instance."""
 from __future__ import annotations
 
 import asyncio
@@ -72,7 +72,7 @@ async def boot_all(
         logger.exception("cleanup_expired failed")
 
     try:
-        from tools import mcp_discovery
+        from tools.discovery import mcp_discovery
         from tools import get_registry
         from tools.discovery.mcp_registry import make_register, make_unregister
         registry = get_registry()

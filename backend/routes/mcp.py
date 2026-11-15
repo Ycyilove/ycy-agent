@@ -1,4 +1,4 @@
-﻿"""MCP 管理路由。
+"""MCP 管理路由。
 
 manager 是从 app 注入的 MCPManagerProxy：
     - connect / disconnect / discover / refresh 走 worker task，安全

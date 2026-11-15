@@ -67,7 +67,6 @@ class Decider:
         tools_schema = self._tools_schema(ctx)
         prompt_msgs = [m.to_openai() for m in ctx.messages]
         t0 = time.perf_counter()
-        t0 = time.perf_counter()
         try:
             resp = await self._generate_with_retry(prompt_msgs, tools_schema)
         except Exception as exc:

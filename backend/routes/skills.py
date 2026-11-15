@@ -1,4 +1,4 @@
-﻿"""技能（Skills）管理路由。"""
+"""技能（Skills）管理路由。"""
 from __future__ import annotations
 import json
 import traceback

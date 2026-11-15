@@ -1,4 +1,4 @@
-﻿"""Trash（回收站）HTTP 路由。"""
+"""Trash（回收站）HTTP 路由。"""
 
 from __future__ import annotations
 

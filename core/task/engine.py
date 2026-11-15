@@ -5,8 +5,6 @@ Approval orchestration lives in Executor; engine only transitions state.
 """
 from __future__ import annotations
 
-from tools.core.format import format_outcome
-
 import logging
 import uuid
 from typing import AsyncIterator, Optional
@@ -42,162 +40,68 @@ class TaskEngine:
         self._executor = executor
         self._recorder = recorder
         self._verifier = verifier
-        self._max_steps = max_steps
+        self._max_steps = max_steps  # 仅兜底；优先 ctx.budget.max_steps
 
-    async def run(self, ctx: RunContext) -> AsyncIterator[object]:
-        yield TaskStartedEvent(
-            task_id=ctx.task_id, session_id=ctx.session_id, turn_id=ctx.turn_id,
-        )
-        if ctx.step_index == 0 and ctx.messages:
-            last_user = next(
-                (m.content for m in reversed(ctx.messages) if m.role == "user"), "",
+    # ────────── 入口 ──────────
+
+    async def run(self, ctx: RunContext, is_resume: bool = False) -> AsyncIterator[object]:
+        if not is_resume:
+            yield TaskStartedEvent(
+                task_id=ctx.task_id, session_id=ctx.session_id, turn_id=ctx.turn_id,
             )
-            if last_user:
-                user_step = _make_step(
-                    f"{ctx.task_id}:{uuid.uuid4().hex[:8]}:user",
-                    last_user.strip(), "done", "user",
-                )
-                self._recorder.record(ctx, user_step)
-                yield StepEvent(step=user_step)
-        analysis_step = _make_step(
-            f"{ctx.task_id}:{ctx.step_index + 1}:analysis",
-            "Analyzing task...", "running", "think",
-        )
-        self._recorder.record(ctx, analysis_step)
-        yield StepEvent(step=analysis_step)
+            async for evt in self._emit_user_step(ctx):
+                yield evt
+            async for evt in self._emit_analysis_step(ctx):
+                yield evt
 
-        last_outcome: Optional[ToolOutcome] = None
         try:
             self._decider.reset_repeat_guard()
         except Exception:
             pass
 
-        while ctx.step_index < self._max_steps:
+        max_steps = getattr(getattr(ctx, "budget", None), "max_steps", 0) or self._max_steps
+        while ctx.step_index < max_steps:
             ctx.step_index += 1
-            try:
-                decision = await self._decider.next(ctx)
-            except Exception as exc:
-                yield ErrorEvent(kind="llm_failed", message=str(exc))
+            decision = await self._decide(ctx)
+            if decision is None:
                 self._recorder.persist_status(ctx, TaskStatus.FAILED.value)
+                yield ErrorEvent(kind="llm_failed", message="decision failed")
                 yield DoneEvent(task_status=TaskStatus.FAILED.value, stop_reason="llm_failed")
                 return
 
             kind = decision.get("kind")
             if kind == "error":
-                yield ErrorEvent(kind=decision.get("stop_reason", "error"), message=decision.get("message", ""))
+                stop = decision.get("stop_reason", "error")
                 self._recorder.persist_status(ctx, TaskStatus.FAILED.value)
-                yield DoneEvent(task_status=TaskStatus.FAILED.value, stop_reason=decision.get("stop_reason", "error"))
+                yield ErrorEvent(kind=stop, message=decision.get("message", ""))
+                yield DoneEvent(task_status=TaskStatus.FAILED.value, stop_reason=stop)
                 return
 
             if kind == "answer":
-                passed, reason = self._verifier.check(ctx, last_outcome)
-                if not passed:
-                    ctx.messages.append(ChatMessage(role="user", content=f"[Harness] {reason}"))
-                    continue
-                content = decision.get("content") or ""
-                if content:
-                    ans_step = _make_step(
-                        f"{ctx.task_id}:{ctx.step_index}:answer",
-                        "Agent response", "done", "answer", log=content,
-                    )
-                    self._recorder.record(ctx, ans_step)
-                    yield StepEvent(step=ans_step)
-                    yield AnswerEvent(text=content)
-                self._recorder.persist_status(ctx, TaskStatus.DONE.value)
-                yield DoneEvent(task_status=TaskStatus.DONE.value, stop_reason="llm_stop")
+                async for evt in self._handle_answer(ctx, decision):
+                    yield evt
                 return
 
             if kind != "tool_calls":
-                yield ErrorEvent(kind="unknown_decision", message=str(kind))
                 self._recorder.persist_status(ctx, TaskStatus.FAILED.value)
+                yield ErrorEvent(kind="unknown_decision", message=str(kind))
                 yield DoneEvent(task_status=TaskStatus.FAILED.value, stop_reason="unknown_decision")
                 return
 
-            for tc in decision.get("tool_calls") or []:
-                name = tc["name"]
-                params = tc["params"]
-                call_id = tc["call_id"]
-
-                if self._decider.should_block_repeat(name, params):
-                    ctx.messages.append(ChatMessage(
-                        role="tool", content="error: repeated identical call",
-                        tool_call_id=call_id,
-                    ))
-                    yield ThinkingEvent(text="[harness] repeated call blocked")
-                    continue
-
-                intent = ToolIntent(call_id=call_id, name=name, params=params)
-                step_id = f"{ctx.task_id}:{ctx.step_index}:tool:{call_id}"
-                start_step = _make_step(
-                    step_id, f"Tool: {name}", "running", "action",
-                    path=_tool_path(params),
-                )
-                self._recorder.record(ctx, start_step)
-                yield StepEvent(step=start_step)
-                yield ToolStartEvent(intent=intent)
-
-                outcome = await self._executor.execute(intent, ctx)
-
-                if outcome.status is ToolStatus.NEEDS_APPROVAL:
-                    approval = await self._executor.request_approval(intent, ctx, step_id=step_id)
-                    ctx.pending = PendingTool(
-                        approval_id=approval["id"], intent=intent, step_id=step_id,
-                    )
-                    self._recorder.persist_snapshot(ctx)
-                    self._recorder.persist_status(ctx, TaskStatus.WAITING.value)
-                    waiting_step = _make_step(
-                        step_id, f"Confirm tool: {name}", "waiting", "action",
-                        path=_tool_path(params), approval=approval,
-                    )
-                    self._recorder.record(ctx, waiting_step)
-                    yield StepEvent(step=waiting_step)
-                    yield ApprovalRequiredEvent(approval_id=approval["id"], intent=intent)
-                    yield DoneEvent(task_status=TaskStatus.WAITING.value, stop_reason="approval_required")
+            async for evt in self._handle_tool_calls(ctx, decision):
+                yield evt
+                if isinstance(evt, ApprovalRequiredEvent):
                     return
-
-                last_outcome = outcome
-                done_status = "done" if outcome.success else "failed"
-                log_text = outcome.rendered if outcome.rendered is not None else ""
-                done_step = _make_step(
-                    step_id,
-                    f"Tool: {name}" + ("" if outcome.success else " (failed)"),
-                    done_status, "action",
-                    path=_tool_path(params),
-                    log=log_text,
-                )
-                self._recorder.record(ctx, done_step)
-                yield StepEvent(step=done_step)
-                yield ToolResultEvent(outcome=outcome)
-
-                ctx.messages.append(ChatMessage(
-                    role="tool", content=log_text, tool_call_id=call_id,
-                ))
-
-                entry = self._executor.file_log_entry(intent, outcome)
-                if entry:
-                    self._executor.persist_file_log(ctx.session_id, entry)
-                    yield FileLogEvent(entry=entry)
-                item = self._executor.trash_item(intent, outcome)
-                if item:
-                    yield TrashEvent(item=item)
-
-                resources = self._executor.resources_from_outcome(outcome)
-                if resources:
-                    res_step = _make_step(
-                        f"{ctx.task_id}:{ctx.step_index}:resources:{call_id}",
-                        f"Tool produced {len(resources)} resources",
-                        "done", "resource", resources=resources,
-                    )
-                    self._recorder.record(ctx, res_step)
-                    yield StepEvent(step=res_step)
+                if isinstance(evt, DoneEvent):
+                    return
 
         self._recorder.persist_status(ctx, TaskStatus.DONE.value)
         yield DoneEvent(task_status=TaskStatus.DONE.value, stop_reason="max_steps")
 
     async def resume(self, ctx: RunContext, grant) -> AsyncIterator[object]:
         if ctx.pending is None:
-            yield ErrorEvent(kind="no_pending", message="no pending tool")
             self._recorder.persist_status(ctx, TaskStatus.FAILED.value)
+            yield ErrorEvent(kind="no_pending", message="no pending tool")
             yield DoneEvent(task_status=TaskStatus.FAILED.value, stop_reason="no_pending")
             return
         intent = ctx.pending.intent
@@ -222,9 +126,7 @@ class TaskEngine:
         self._recorder.record(ctx, done_step)
         yield StepEvent(step=done_step)
         yield ToolResultEvent(outcome=outcome)
-        ctx.messages.append(ChatMessage(
-            role="tool", content=log_text, tool_call_id=intent.call_id,
-        ))
+        ctx.messages.append(ChatMessage(role="tool", content=log_text, tool_call_id=intent.call_id))
         entry = self._executor.file_log_entry(intent, outcome)
         if entry:
             self._executor.persist_file_log(ctx.session_id, entry)
@@ -232,5 +134,134 @@ class TaskEngine:
         item = self._executor.trash_item(intent, outcome)
         if item:
             yield TrashEvent(item=item)
-        async for evt in self.run(ctx):
+        async for evt in self.run(ctx, is_resume=True):
             yield evt
+
+    # ────────── 私有步骤 ──────────
+
+    async def _emit_user_step(self, ctx: RunContext) -> AsyncIterator[object]:
+        if ctx.step_index != 0 or not ctx.messages:
+            return
+        last_user = next(
+            (m.content for m in reversed(ctx.messages) if m.role == "user"), "",
+        )
+        if not last_user:
+            return
+        user_step = _make_step(
+            f"{ctx.task_id}:{uuid.uuid4().hex[:8]}:user",
+            last_user.strip(), "done", "user",
+        )
+        self._recorder.record(ctx, user_step)
+        yield StepEvent(step=user_step)
+
+    async def _emit_analysis_step(self, ctx: RunContext) -> AsyncIterator[object]:
+        analysis_step = _make_step(
+            f"{ctx.task_id}:{ctx.step_index + 1}:analysis",
+            "Analyzing task...", "running", "think",
+        )
+        self._recorder.record(ctx, analysis_step)
+        yield StepEvent(step=analysis_step)
+
+    async def _decide(self, ctx: RunContext) -> Optional[dict]:
+        try:
+            return await self._decider.next(ctx)
+        except Exception as exc:
+            logger.exception("[engine] decider.next failed")
+            return {"kind": "error", "stop_reason": "llm_failed", "message": str(exc)}
+
+    async def _handle_answer(self, ctx: RunContext, decision: dict) -> AsyncIterator[object]:
+        last_outcome = getattr(ctx, "_last_outcome", None)
+        passed, reason = self._verifier.check(ctx, last_outcome)
+        if not passed:
+            ctx.messages.append(ChatMessage(role="user", content=f"[Harness] {reason}"))
+            return
+        content = decision.get("content") or ""
+        if content:
+            ans_step = _make_step(
+                f"{ctx.task_id}:{ctx.step_index}:answer",
+                "Agent response", "done", "answer", log=content,
+            )
+            self._recorder.record(ctx, ans_step)
+            yield StepEvent(step=ans_step)
+            yield AnswerEvent(text=content)
+        self._recorder.persist_status(ctx, TaskStatus.DONE.value)
+        yield DoneEvent(task_status=TaskStatus.DONE.value, stop_reason="llm_stop")
+
+    async def _handle_tool_calls(self, ctx: RunContext, decision: dict) -> AsyncIterator[object]:
+        for tc in decision.get("tool_calls") or []:
+            name = tc["name"]
+            params = tc["params"]
+            call_id = tc["call_id"]
+
+            if self._decider.should_block_repeat(name, params):
+                ctx.messages.append(ChatMessage(
+                    role="tool", content="error: repeated identical call",
+                    tool_call_id=call_id,
+                ))
+                yield ThinkingEvent(text="[harness] repeated call blocked")
+                continue
+
+            intent = ToolIntent(call_id=call_id, name=name, params=params)
+            step_id = f"{ctx.task_id}:{ctx.step_index}:tool:{call_id}"
+            start_step = _make_step(
+                step_id, f"Tool: {name}", "running", "action",
+                path=_tool_path(params),
+            )
+            self._recorder.record(ctx, start_step)
+            yield StepEvent(step=start_step)
+            yield ToolStartEvent(intent=intent)
+
+            outcome = await self._executor.execute(intent, ctx)
+
+            if outcome.status is ToolStatus.NEEDS_APPROVAL:
+                approval = await self._executor.request_approval(intent, ctx, step_id=step_id)
+                ctx.pending = PendingTool(
+                    approval_id=approval["id"], intent=intent, step_id=step_id,
+                )
+                self._recorder.persist_snapshot(ctx)
+                self._recorder.persist_status(ctx, TaskStatus.WAITING.value)
+                waiting_step = _make_step(
+                    step_id, f"Confirm tool: {name}", "waiting", "action",
+                    path=_tool_path(params), approval=approval,
+                )
+                self._recorder.record(ctx, waiting_step)
+                yield StepEvent(step=waiting_step)
+                yield ApprovalRequiredEvent(approval_id=approval["id"], intent=intent)
+                yield DoneEvent(task_status=TaskStatus.WAITING.value, stop_reason="approval_required")
+                return
+
+            ctx._last_outcome = outcome
+            done_status = "done" if outcome.success else "failed"
+            log_text = outcome.rendered if outcome.rendered is not None else ""
+            done_step = _make_step(
+                step_id,
+                f"Tool: {name}" + ("" if outcome.success else " (failed)"),
+                done_status, "action",
+                path=_tool_path(params),
+                log=log_text,
+            )
+            self._recorder.record(ctx, done_step)
+            yield StepEvent(step=done_step)
+            yield ToolResultEvent(outcome=outcome)
+
+            ctx.messages.append(ChatMessage(
+                role="tool", content=log_text, tool_call_id=call_id,
+            ))
+
+            entry = self._executor.file_log_entry(intent, outcome)
+            if entry:
+                self._executor.persist_file_log(ctx.session_id, entry)
+                yield FileLogEvent(entry=entry)
+            item = self._executor.trash_item(intent, outcome)
+            if item:
+                yield TrashEvent(item=item)
+
+            resources = self._executor.resources_from_outcome(outcome)
+            if resources:
+                res_step = _make_step(
+                    f"{ctx.task_id}:{ctx.step_index}:resources:{call_id}",
+                    f"Tool produced {len(resources)} resources",
+                    "done", "resource", resources=resources,
+                )
+                self._recorder.record(ctx, res_step)
+                yield StepEvent(step=res_step)

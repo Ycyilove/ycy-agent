@@ -1,4 +1,4 @@
-﻿"""LangChain 后端服务模块 —— 应用装配层。
+"""LangChain 后端服务模块 —— 应用装配层。
 
 集成 LLM 调用封装、RAG 知识库、Agent 工具调用、Chains 工作流。
 支持 ModelScope API（兼容 OpenAI 格式）和本地模型加载。
