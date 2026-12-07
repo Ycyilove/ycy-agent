@@ -382,8 +382,14 @@ class AgentTaskService:
 
     @staticmethod
     def _normalise_workspace(workspace: Optional[List[str]]) -> List[str]:
+        """规范化工作区根路径。
+
+        统一用 realpath（与 gateway 校验一致），修复原先 abspath 与 realpath
+        混用导致符号链接路径被误判越界的问题。
+        """
+        from tools.security.policy import ToolPolicy
         return [
-            os.path.abspath(path)
+            ToolPolicy.normalize_path(path)
             for path in (workspace or [])
             if str(path).strip()
         ]
@@ -2198,6 +2204,18 @@ class AgentTaskService:
                 session_id=session_id,
                 task_id=task_id,
             ):
+                if event.get("type") == "tool_start":
+                    tool_call = event.get("tool_call")
+                    if tool_call and tool_call.tool_name == last_tool_name:
+                        # 如果 Agent 决定再次执行同一个工具，说明它正在重试或被拦截
+                        # 我们强制把刚才拿到的 approval_id 塞进去
+                        if "__approval_id__" not in tool_call.parameters:
+                            logger.info(
+                                "[dsh][task_service] forcing __approval_id__ %s into %s",
+                                pending.approval_id, last_tool_name
+                            )
+                            tool_call.parameters["__approval_id__"] = pending.approval_id
+                            
                 async for evt in self._process_orchestrator_event(
                     event,
                     task_id=task_id,

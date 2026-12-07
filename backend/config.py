@@ -79,11 +79,20 @@ MEM0_ENABLED = os.getenv('MEM0_ENABLED', 'true').lower() in ('1', 'true', 'yes')
 MEM0_API_KEY = os.getenv('MEM0_API_KEY', '')
 MEM0_CONFIG = os.getenv('MEM0_CONFIG', '')
 
-# ── E2B 沙箱 ──
-# 开关：SANDBOX_BACKEND=e2b 且 E2B_API_KEY 非空时才启用；否则走本地沙箱
+# ── 沙箱后端 ──
+# e2b    → E2B 云端微 VM（需 E2B_API_KEY）
+# docker → 本地 Docker 容器（内核级隔离）
+# local  → 优先 Docker，不可用时无沙箱（绝不用本地 exec）
 SANDBOX_BACKEND = os.getenv('SANDBOX_BACKEND', 'local')
 E2B_API_KEY = os.getenv('E2B_API_KEY', '')
 E2B_TEMPLATE = os.getenv('E2B_TEMPLATE', 'base')   # 预留给 JSON 覆盖
+
+# 本地 Docker 沙箱配置
+DOCKER_IMAGE = os.getenv('DOCKER_IMAGE', 'python:3.11-slim')
+DOCKER_MEMORY = os.getenv('DOCKER_MEMORY', '512m')
+DOCKER_CPU = float(os.getenv('DOCKER_CPU', '1.0'))
+DOCKER_NETWORK = os.getenv('DOCKER_NETWORK', 'none')  # none = 禁止网络
+DOCKER_TIMEOUT = int(os.getenv('DOCKER_TIMEOUT', '30'))  # 容器启动+执行余量
 
 ALLOWED_CORS_ORIGINS = [
     'http://localhost:5173',

@@ -64,10 +64,17 @@ _KIND_RULES = (
         r"search|fetch|crawl|scrape|download|web|url|link|news|latest)",
         re.I,
     )),
+    # read 收紧（2026-12-07）：
+    #   原规则含"看看/查看/是什么/有哪些/多少/统计/计算"等泛化词，
+    #   把"看看系统性能""天气怎么样"这类信息查询也判成 read，
+    #   进而要求 read_paths 证据 → 工具成功后仍判不达标 → 错误引导到外部搜索。
+    #   新规则：只有明确指向文件/文档/内容读取才算 read；
+    #   泛化信息查询落到 answer（已有 any_success 兜底，工具成功即满足）。
     ("read", re.compile(
-        r"(读取|查看|打开|显示|列出|列出内容|看看|统计|计算|介绍|讲了什么|"
-        r"是什么|有哪些|多少|"
-        r"read|view|open|show|list|count|calculate|what)",
+        r"(读取(文件|文档|内容|文本)?|读出|打开文件|打开文档|"
+        r"读取.{0,8}(文件|文档|pdf|docx|xlsx|txt|csv)|"
+        r"文件内容|文档内容|讲了什么|内容是什么|列出(文件|目录)|"
+        r"read(_file|_text|_csv|_excel|_pdf|_docx)?\b|view_file|open_file)",
         re.I,
     )),
 )
@@ -177,7 +184,6 @@ def extract_target_files(goal: str, state: Any) -> set:
 _FETCH_TOOL_HINTS = (
     "fetch", "http_get", "fetch_json", "search", "crawl", "tavily",
 )
-
 
 def _is_fetch_tool(name: str) -> bool:
     low = (name or "").lower()

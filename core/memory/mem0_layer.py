@@ -108,8 +108,9 @@ _PATH_KEYS = ("file_path", "path", "old_path", "output_path", "directory")
 
 
 def _is_write_tool(tool_name: str) -> bool:
-    lower = (tool_name or "").lower()
-    return any(h in lower for h in _WRITE_TOOL_HINTS)
+    """判定写类工具。委托给统一安全策略，避免与 gateway 判定漂移。"""
+    from tools.security.policy import get_policy
+    return get_policy().classify(tool_name).is_write
 
 
 def _extract_paths_from_text(text: str) -> List[str]:
@@ -124,6 +125,49 @@ def _extract_paths_from_text(text: str) -> List[str]:
             seen.add(p)
             result.append(p)
     return result
+
+
+# ── 意图结构化抽取（P2 改进）──
+# 原实现把整句消息截断 500 字当 user_intent，噪声大、召回时只能取 1 条。
+# 这里做轻量结构化：过滤寒暄/无信息量问句，抽取 action + object + constraint。
+_FILLER_PATTERNS = (
+    "你好", "谢谢", "好的", "嗯", "请问", "帮我", "麻烦", "在吗",
+    "hello", "hi ", "thanks", "ok ", "please",
+)
+
+# 用户偏好/约束信号词 → 这类消息作为高价值事实保留
+_PREFERENCE_SIGNALS = (
+    "喜欢", "不喜欢", "偏好", "习惯", "一直", "总是", "从来",
+    "不要", "别", "必须", "必须得", "要求", "希望", "记住",
+    "以后", "以后都", "默认", "instead", "always", "never", "prefer",
+)
+
+
+def _extract_structured_intent(text: str, max_chars: int = 200) -> Optional[str]:
+    """从用户消息抽取结构化意图。无信息量返回 None。
+
+    规则（零 LLM 成本）：
+        - 纯寒暄 / 过短 → 丢弃
+        - 含偏好信号 → 整句保留（这是高价值长期事实），标注 [偏好]
+        - 其余 → 截断到 max_chars，去除首尾语气词
+    """
+    if not text:
+        return None
+    t = text.strip()
+    if len(t) < 4:
+        return None
+
+    lowered = t.lower()
+    # 纯填充语（去掉已知填充词后为空）
+    core = lowered
+    for w in _FILLER_PATTERNS:
+        core = core.replace(w, " ")
+    if not re.search(r"[\u4e00-\u9fff\w]", core):
+        return None
+
+    if any(sig in lowered for sig in _PREFERENCE_SIGNALS):
+        return f"[偏好] {t[:max_chars]}"
+    return t[:max_chars]
 
 
 def _extract_paths_from_params(tool_name: str, params: Dict[str, Any]) -> List[str]:
@@ -470,9 +514,17 @@ def remember_user_message(session_id: str, message: str) -> None:
     for p in _dedup(_extract_paths_from_text(text)):
         _add_fact(session_id, p, "file_path")
 
-    # 2. 用户意图事实（截断 500 字符，避免超长）
-    intent = text[:500]
-    _add_fact(session_id, intent, "user_intent")
+    # 2. 结构化用户意图（P2 改进：过滤寒暄 + 偏好标注）
+    intent = _extract_structured_intent(text)
+    if intent is None:
+        record_skip(
+            reason="intent_filler_filtered", tool_name=None,
+            params={"text": text[:100]},
+        )
+        return
+    # 偏好类事实单独归类，便于后续跨会话沉淀为 user_profile
+    fact_type = "user_profile" if intent.startswith("[偏好]") else "user_intent"
+    _add_fact(session_id, intent, fact_type)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -581,22 +633,31 @@ def recall_recent_facts(session_id: str, limit: int = 8) -> List[str]:
         record_recall(session_id=session_id, limit=limit, results=[])
         return []
 
-    out: List[str] = []
-    seen = set()
-    intent_count = 0  # 通用：user_intent 只取最近 1 条（避免多轮意图污染）
+    # P2 改进：
+    #   原逻辑 user_intent 只保留最近 1 条（intent_count>=1 跳过），历史意图被丢弃。
+    #   改为：路径事实全部保留；非路径事实按价值排序——
+    #     [偏好]/user_profile 类高价值优先，普通意图按最近顺序，全局去重。
     import re as _re
+
+    paths: List[str] = []
+    profiles: List[str] = []   # [偏好] 标注的高价值事实
+    intents: List[str] = []
+    seen = set()
+
     for t in texts:
-        if t in seen:
+        if not t or t in seen:
             continue
         seen.add(t)
-        is_path = bool(_re.match(r"^[A-Za-z]:[\\/]|^/", t))
-        if not is_path:
-            if intent_count >= 1:
-                continue
-            intent_count += 1
-        out.append(t)
-        if len(out) >= limit:
-            break
+        if _re.match(r"^[A-Za-z]:[\\/]|^/", t):
+            paths.append(t)
+        elif t.startswith("[偏好]"):
+            profiles.append(t)
+        else:
+            intents.append(t)
+
+    # 偏好优先（这是真正跨会话有价值的），其次路径，最后普通意图
+    ordered = profiles + paths + intents
+    out = ordered[:limit]
 
     record_recall(session_id=session_id, limit=limit, results=out)
     return out

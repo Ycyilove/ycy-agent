@@ -31,6 +31,14 @@ INTENT_TAG_DESCRIPTIONS: Dict[str, str] = {
     "db_write": "数据库写操作",
     "compute": "数值/时间计算",
     "knowledge_read": "知识库检索",
+    # C 端系统 / 桌面
+    "process_read": "查看进程列表或进程信息",
+    "process_kill": "终止或关闭进程",
+    "app_launch": "启动应用或打开文件",
+    "system_info": "查询系统信息（内存/磁盘/CPU）",
+    "clipboard_read": "读取剪贴板",
+    "clipboard_write": "写入剪贴板",
+    "notify": "发送系统通知",
 }
 
 
@@ -119,6 +127,16 @@ _TOOL_INTENT_TAGS_BY_SUFFIX: Dict[str, List[str]] = {
     "tavily_extract": ["network_read"],
     "tavily_research": ["search_name", "network_read"],
     "fetch": ["network_read"],
+
+    # C 端系统 / 桌面工具
+    "list_processes": ["process_read"],
+    "find_process": ["process_read"],
+    "get_system_info": ["system_info"],
+    "kill_process": ["process_kill"],
+    "launch_app": ["app_launch"],
+    "get_clipboard": ["clipboard_read"],
+    "set_clipboard": ["clipboard_write"],
+    "send_notification": ["notify"],
 }
 
 

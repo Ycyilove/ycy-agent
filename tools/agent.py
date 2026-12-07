@@ -136,13 +136,14 @@ class ToolAgent:
         if not tool_func:
             return None
         metadata = self.registry.get_metadata(intent.suggested_tool)
-        danger_level = metadata.danger_level if metadata else "safe"
+        from tools.security.policy import get_policy
+        profile = get_policy().classify(intent.suggested_tool, metadata, intent.parameters)
         return ToolCallRequest(
             tool_name=intent.suggested_tool,
             parameters=intent.parameters,
             confidence=intent.confidence,
             reasoning=intent.reasoning,
-            user_confirmation_needed=danger_level in ["medium", "high"],
+            user_confirmation_needed=profile.needs_confirmation,
         )
 
     def _extract_artifacts(self, tool_name: str, result: Any) -> List[Artifact]:
@@ -199,43 +200,28 @@ class ToolAgent:
         from tools.security.gateway import get_gateway, get_security_context
         ctx = get_security_context()
         meta = self.registry.get_metadata(tool_name)
+        security_decision = None
         if ctx is not None:
-            decision = get_gateway().check(tool_name, params, meta, ctx)
-            if not decision.allowed:
+            security_decision = get_gateway().check(tool_name, params, meta, ctx)
+            if not security_decision.allowed:
                 logger.warning(
-                    "[dsh][security] blocked %s: %s", tool_name, decision.reason
+                    "[dsh][security] blocked %s: %s", tool_name, security_decision.reason
                 )
                 return ToolCallResult(
                     tool_name=tool_name, success=False,
-                    error=f"安全网关拒绝: {decision.reason}",
+                    error=f"安全网关拒绝: {security_decision.reason}",
                     execution_time=time.time() - start_time,
                     parameters=params,
                 )
 
-        # ── 新增：L2 或写操作必须 verify 审批 ──
-        if meta is not None:
-            trust = getattr(meta, "trust_level", 0)
-            is_write = get_gateway().is_write_operation(tool_name, meta)
-            if trust == 2 or is_write:
-                approval_id = params.get("__approval_id__")
-                if not approval_id:
-                    return ToolCallResult(
-                        tool_name=tool_name, success=False,
-                        error="需要审批但缺少 __approval_id__",
-                        execution_time=time.time() - start_time,
-                        parameters=params,
-                    )
-                from tools.security.approval import get_approval_store
-                if not get_approval_store().verify(approval_id, tool_name, params):
-                    return ToolCallResult(
-                        tool_name=tool_name, success=False,
-                        error=(
-                            f"审批校验失败：approval_id={approval_id} "
-                            "已过期/已消费/参数不匹配"
-                        ),
-                        execution_time=time.time() - start_time,
-                        parameters=params,
-                    )
+        # ── 审批校验：单一决策原则 ──
+        # 架构统一（2026-12-07）：
+        #   审批的"是否需要"与"是否已批准"全部由 SecurityGateway.check 裁决：
+        #     - 未批准 → gateway 返回 needs_approval，编排层弹框（run.py）
+        #     - 已批准 → ctx.approved_approval_ids 含该 id，gateway 放行
+        #   本层（ToolAgent）只负责执行，不再做第二次审批判定或重复 verify，
+        #   彻底消除"gateway 放行但本层硬要 approval_id"的双重标准。
+        #   保留 __approval_id__ 到调用 tool_func 前剥离（E3），避免参数泄漏。
 
         # ── E3: gateway.check + L2 verify 都过了，现在才剥离 __approval_id__ ──
         if isinstance(params, dict):

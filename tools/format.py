@@ -21,8 +21,12 @@ def format_tool_result(
     result: ToolCallResult,
     *,
     available_tools: Optional[List[str]] = None,
+    retry_count: int = 0,
 ) -> str:
     """格式化工具结果。
+
+    retry_count: 该工具本次连续失败次数，用于失败 hint 的换策略提醒
+                 （默认 0，向后兼容现有调用方）。
 
     ⚠️ 安全：MCP 返回不提取 guidance（防 prompt injection）。
     """
@@ -224,6 +228,7 @@ def format_tool_result(
         error_message=error_message,
         failed_tool_name=result.tool_name,
         available_tools=available,
+        retry_count=retry_count,
     )
 
     # 1. 内置工具 guidance（MCP 返回不提取）

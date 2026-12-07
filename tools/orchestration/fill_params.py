@@ -651,6 +651,21 @@ class FillParamsMixin:
                 )
                 adapted.pop(_pk, None)
 
+        for _pk in ("file_path", "path", "output_path", "directory", "dir"):
+            if _pk in adapted and isinstance(adapted[_pk], str):
+                original_path = adapted[_pk]
+                # 1. 处理可能的双重转义 (\\\\ -> \\)
+                cleaned = original_path.replace('\\\\', '\\')
+                # 2. 统一使用 os.path.normpath 处理多余的分隔符和相对路径符号
+                normalized = os.path.normpath(cleaned)
+                
+                if normalized != original_path:
+                    logger.info(
+                        "[dsh][orchestrator] _fill_params: normalized path for %s: %r -> %r",
+                        _pk, original_path, normalized
+                    )
+                    adapted[_pk] = normalized
+                    
         return adapted
 
     _VERIFY_TOOL_HINTS = (

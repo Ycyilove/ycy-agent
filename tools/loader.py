@@ -10,21 +10,26 @@ from tools import get_registry
 _logger = logging.getLogger(__name__)
 
 
-# ── 条件注册 run_python_code（仅 E2B 可用时） ──
+# ── 条件注册 run_python_code（仅沙箱后端可用时） ──
 def _register_sandbox_if_available() -> None:
     try:
         from .tools_def.sandbox import is_backend_available, run_python_code  # noqa: F401
+        from infra.sandbox import get_backend_status
     except Exception:
         _logger.exception("[loader] sandbox 模块加载失败，跳过 run_python_code")
         return
+    status = get_backend_status()
     if is_backend_available():
-        _logger.info("[loader] run_python_code 已注册（E2B 后端可用）")
+        _logger.info(
+            "[loader] run_python_code 已注册（沙箱后端=%s）", status["backend"]
+        )
     else:
         # 装饰器已注册，需显式 unregister
         get_registry().unregister("run_python_code")
         _logger.warning(
-            "[loader] run_python_code 未注册：E2B 后端不可用"
-            "（SANDBOX_BACKEND!=e2b 或 E2B_API_KEY 缺失）"
+            "[loader] run_python_code 未注册：无可用沙箱后端（%s）。"
+            "可配置 E2B_API_KEY 或安装 Docker 后重启。",
+            status.get("reason") or "未配置",
         )
 
 
@@ -79,6 +84,13 @@ from .tools_def.mysql import (  # noqa: E402,F401
     mysql_count,
 )
 from .tools_def import knowledge as knowledge_tools  # noqa: E402,F401
+# ── C 端通用工具集（系统 / 桌面）──
+from .tools_def.system import (  # noqa: E402,F401
+    list_processes, find_process, kill_process, launch_app, get_system_info,
+)
+from .tools_def.desktop import (  # noqa: E402,F401
+    get_clipboard, set_clipboard, send_notification,
+)
 from .tools_def.tool_result_reader import read_tool_result  # noqa: E402,F401
 from . import mcp_discovery  # noqa: E402,F401
 from tools.skills.loader import reload_skills as _reload_skills  # noqa: E402
@@ -128,5 +140,8 @@ __all__ = [
     'mysql_describe_table',
     'mysql_show_databases',
     'mysql_count',
+    # C 端系统 / 桌面工具
+    'list_processes', 'find_process', 'kill_process', 'launch_app', 'get_system_info',
+    'get_clipboard', 'set_clipboard', 'send_notification',
     'load_all_tools',
 ]

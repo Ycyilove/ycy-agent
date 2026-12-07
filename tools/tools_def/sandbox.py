@@ -1,15 +1,14 @@
-"""沙箱执行：**只允许 E2B 后端**。
+"""沙箱代码执行工具（E2B 云端 / 本地 Docker）。
 
-⚠️ 安全决策：
-    本地 `exec()` 沙箱（黑名单正则 + SafeGlobals）可被属性链逃逸
-    （`().__class__.__bases__[0].__subclasses__()`）绕过，等同 RCE。
-    因此本模块**不再提供本地执行路径**：
-    - SANDBOX_BACKEND != "e2b" → 工具不注册（见 tools/loader.py）
-    - E2B 初始化失败 → 工具不注册
-    - E2B 执行失败 → 直接返回失败，**不降级到本地**
+安全设计：
+    - 只使用内核级隔离的后端（E2B 微 VM 或 Docker 容器），
+      绝不使用本地 exec()——属性链逃逸（().__class__.__bases__[0]...）等同 RCE。
+    - 后端不可用 → 工具不注册（见 tools/loader.py），模型无法调用。
+    - 后端执行失败 → 直接返回失败，不降级到不安全路径。
 
-    如果部署环境没有 E2B，请改用其他专用工具（read_csv / write_excel 等）
-    完成数据处理，而不是 run_python_code。
+后端选择由 infra/sandbox.py 统一管理，启动时打印当前生效的后端：
+    [sandbox] ✅ 后端已生效: E2B(...) 或 Docker(...)
+    [sandbox] ⚠ 无可用沙箱 → run_python_code 不会注册
 """
 
 from __future__ import annotations
@@ -18,7 +17,8 @@ import logging
 from typing import Any, Dict
 
 from .. import tool
-from infra.sandbox import get_backend as _get_e2b_backend
+from infra.sandbox import get_backend as _get_backend
+from infra.sandbox import get_backend_name as _get_backend_name
 
 logger = logging.getLogger(__name__)
 
@@ -43,16 +43,17 @@ class ExecutionResult:
 
 
 def is_backend_available() -> bool:
-    """E2B 后端是否可用（供 loader 条件注册）。"""
-    return _get_e2b_backend() is not None
+    """沙箱后端是否可用（供 loader 条件注册）。"""
+    return _get_backend() is not None
 
 
 @tool(
     name="run_python_code",
     description=(
-        "在 E2B 云端沙箱中执行 Python 代码，支持数学运算、数据处理、字符串操作。"
-        "**仅在 E2B 后端可用时注册**；不可用时本工具不会出现在工具目录里。"
-        "禁止访问宿主文件系统与网络。"
+        "在隔离沙箱中执行 Python 代码，支持数学运算、数据处理、字符串操作。"
+        "后端为 E2B 云端沙箱或本地 Docker 容器（内核级隔离）。"
+        "**仅在沙箱后端可用时注册**；不可用时本工具不会出现在工具目录里。"
+        "沙箱禁止访问宿主文件系统与网络。"
     ),
     parameters={
         "code": {"type": "str", "description": "要执行的Python代码"},
@@ -67,25 +68,25 @@ def is_backend_available() -> bool:
     danger_level="safe",
 )
 def run_python_code(code: str, timeout: int = 10) -> ExecutionResult:
-    """在 E2B 沙箱中执行 Python 代码（无本地回退）。"""
+    """在隔离沙箱中执行 Python 代码。"""
     import time
     start_time = time.time()
 
-    e2b = _get_e2b_backend()
-    if e2b is None:
-        # 正常不会走到这里（loader 条件注册），保底：
+    backend = _get_backend()
+    if backend is None:
         return ExecutionResult(
             success=False,
             error=(
-                "E2B 沙箱后端不可用，run_python_code 拒绝执行。"
+                "沙箱后端不可用，run_python_code 拒绝执行。"
                 "请改用 read_csv / write_excel / read_pdf_text 等专用工具，"
-                "或在 .env 配置 SANDBOX_BACKEND=e2b + E2B_API_KEY 后重启。"
+                "或配置 E2B_API_KEY / 安装并启动 Docker 后重启。"
             ),
             execution_time=time.time() - start_time,
         )
 
+    backend_name = getattr(backend, "name", _get_backend_name())
     try:
-        payload = e2b.execute(code, timeout=timeout)
+        payload = backend.execute(code, timeout=timeout)
         return ExecutionResult(
             success=payload["success"],
             output=payload["output"],
@@ -93,10 +94,12 @@ def run_python_code(code: str, timeout: int = 10) -> ExecutionResult:
             execution_time=payload["execution_time"],
         )
     except Exception as exc:
-        # ── 安全：E2B 失败不降级到本地（本地 exec 已删除） ──
-        logger.exception("[sandbox] E2B 执行失败")
+        logger.exception("[sandbox] %s 执行失败", backend_name)
         return ExecutionResult(
             success=False,
-            error=f"E2B 执行异常: {type(exc).__name__}: {exc}",
+            error=f"{backend_name} 执行异常: {type(exc).__name__}: {exc}",
             execution_time=time.time() - start_time,
         )
+
+
+__all__ = ["ExecutionResult", "is_backend_available", "run_python_code"]

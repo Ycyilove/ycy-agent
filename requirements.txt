@@ -62,3 +62,11 @@ qdrant-client>=1.7.0
 python-dotenv>=1.0.0
 
 docling-core>=2.0.0
+
+# C 端通用工具集（系统/桌面能力）
+# psutil: 进程列举/系统信息更完整；未安装时自动降级到系统命令（tasklist/taskkill/ps）
+psutil>=5.9.0
+# pyperclip: 剪贴板读写；未安装时自动降级到 PowerShell/pbcopy/xclip
+pyperclip>=1.8.0
+# plyer: 跨平台系统通知；未安装时自动降级到平台命令
+plyer>=2.1.0

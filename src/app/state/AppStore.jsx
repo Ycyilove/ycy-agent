@@ -377,6 +377,24 @@ function reducer(state, action) {
     case 'TOGGLE_RIGHT':
       return { ...state, rightCollapsed: !state.rightCollapsed };
 
+    case 'APPROVAL_REQUIRED': {
+      const { taskId, stepId, approval } = action.payload;
+      return {
+        ...state,
+        tasks: state.tasks.map(task => {
+          if (task.id !== taskId) return task;
+          return {
+            ...task,
+            steps: task.steps.map(step => {
+              if (step.id !== stepId) return step;
+              // 将审批信息挂载到 step 上，触发 ApprovalCard 渲染
+              return { ...step, status: 'waiting_approval', approval };
+            }),
+          };
+        }),
+      };
+    }
+    
     default:
       return state;
   }

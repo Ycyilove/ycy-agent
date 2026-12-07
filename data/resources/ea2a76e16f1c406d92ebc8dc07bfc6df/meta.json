@@ -1,0 +1,13 @@
+{
+  "id": "ea2a76e16f1c406d92ebc8dc07bfc6df",
+  "kind": "text",
+  "filename": "47eff84f_hello.txt",
+  "mime": "text/plain",
+  "size": 11,
+  "url": "/api/resources/ea2a76e16f1c406d92ebc8dc07bfc6df",
+  "source": "tool",
+  "source_tool": "delete_file",
+  "task_id": "task-1796631046621",
+  "session_id": "2d13d4b9-63ab-4ef4-8a1c-082853b03bd8",
+  "created_at": 1796634479.9589097
+}

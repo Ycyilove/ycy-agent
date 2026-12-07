@@ -268,7 +268,12 @@ class RunMixin:
         state: OrchestratorState,
         tools: Dict[str, Any],
     ) -> Optional[str]:
-        """只做幂等拦截。失败切换交给 prompt 约束。"""
+        """幂等拦截 + 失败预算拦截。
+
+        修复（2026-12-07）：原实现只拦重复参数，参数一变计数就失效，
+        导致 tavily_search 换 5 次参数仍循环。现在按「工具名」累计失败，
+        达到预算后强制换工具/结束。
+        """
         if tool_name in self._MCP_DISCOVERY_TOOLS:
             count = getattr(state, "discovery_count", 0)
             if count >= 5:
@@ -277,6 +282,21 @@ class RunMixin:
                     f"**下一步**：用已连接的工具，或 done=true 告诉用户"
                     f"找不到合适的外部服务。"
                 )
+
+        # ── 失败预算：按工具名累计（忽略参数变化）──
+        failures_by_tool = getattr(state, "_tool_failure_counts", None)
+        if failures_by_tool is None:
+            failures_by_tool = {}
+            state._tool_failure_counts = failures_by_tool
+        fail_count = failures_by_tool.get(tool_name, 0)
+        budget = 3
+        if fail_count >= budget:
+            return (
+                f"⛔ 工具 {tool_name} 已连续失败 {fail_count} 次，达到重试预算。"
+                f"**禁止再次调用该工具**（换参数也没用）。\n"
+                f"**下一步**：换用其它工具；若没有可用工具，直接 done=true "
+                f"并向用户说明无法完成。不要反复重试同一工具。"
+            )
 
         metadata = tools.get(tool_name)
         idem = classify_tool_idempotency(tool_name, metadata)
@@ -809,6 +829,8 @@ class RunMixin:
                     )
                     yield {
                         "type": "approval_required",
+                        "task_id": getattr(state, "task_id", ""),
+                        "session_id": getattr(state, "session_id", ""),
                         "step": step_index,
                         "tool_call": tool_call,
                         "reason": sec_decision.reason,
@@ -896,6 +918,10 @@ class RunMixin:
 
             if result.success:
                 state.mark_success(tool_name, params, step_index)
+                # 成功后清零该工具的失败预算计数（新的一轮尝试）
+                _counts = getattr(state, "_tool_failure_counts", None)
+                if _counts is not None and tool_name in _counts:
+                    _counts[tool_name] = 0
 
                 _is_web_tool_now = (
                     tool_name.startswith("mcp__tavily")
@@ -1129,6 +1155,17 @@ class RunMixin:
                 state._consecutive_failures[_fk] = (
                     state._consecutive_failures.get(_fk, 0) + 1
                 )
+                # 按工具名累计失败次数（忽略参数变化），供 _intercept_call 失败预算拦截
+                _counts = getattr(state, "_tool_failure_counts", None)
+                if _counts is None:
+                    _counts = {}
+                    state._tool_failure_counts = _counts
+                _counts[tool_name] = _counts.get(tool_name, 0) + 1
+                if _counts[tool_name] >= 3:
+                    logger.warning(
+                        "[dsh][orchestrator] 工具 %s 已失败 %d 次，下次调用将被拦截",
+                        tool_name, _counts[tool_name],
+                    )
 
             # 通用：从错误里提取合法枚举，回填 state.known_enums
             # （MCP server 的 input_schema 里 operations 是 array of any，

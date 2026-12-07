@@ -153,6 +153,39 @@ export default function TaskComposer() {
         return;
       }
 
+      if (event.type === 'approval_required') {
+        dispatch({
+          type: 'ADD_APPROVAL',
+          item: {
+            id: event.approval_id,
+            taskId: taskId, // 确保传入当前任务 ID
+            stepId: event.step, // 确保传入当前步骤 ID
+            toolName: event.tool_call?.tool_name,
+            params: event.tool_call?.parameters,
+            sessionId: activeSessionId, // 从当前上下文获取 session_id
+            reason: event.reason,
+          },
+        });
+        
+        // 同时更新 Step 状态为 waiting_approval，以便 TimelineStep 能渲染 ApprovalCard
+        dispatch({
+          type: 'UPSERT_STEP',
+          taskId,
+          step: {
+            id: event.step,
+            status: 'waiting_approval',
+            approval: {
+              id: event.approval_id,
+              toolName: event.tool_call?.tool_name,
+              sessionId: activeSessionId,
+              taskId: taskId,
+              stepId: event.step,
+            },
+          },
+        });
+        return;
+      }
+
       if (event.type === 'error') {
         dispatch({
           type: 'UPSERT_STEP',

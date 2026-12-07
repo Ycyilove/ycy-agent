@@ -78,8 +78,8 @@ class ModelScopeLLM:
             model=self.model,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
-            api_key=_cfg().YUNDU_API_KEY,
-            base_url=_cfg().YUNDU_BASE_URL,
+            api_key=_cfg().SILICONFLOW_API_KEY,
+            base_url=_cfg().SILICONFLOW_BASE_URL,
             max_retries=2
         )
 
