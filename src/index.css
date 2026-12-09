@@ -2,9 +2,7 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 全局基础样式。设计令牌由 src/styles/tokens.css 提供，
-   该文件已在 App.jsx 顶部导入，这里不再重复导入以避免
-   PostCSS 对 @import 顺序的限制。 */
+/* 全局基础样式。设计令牌由 src/styles/tokens.css 提供（App.jsx 顶部导入）。 */
 
 :root {
   color-scheme: dark;
@@ -33,26 +31,7 @@ body {
   flex-direction: column;
 }
 
-/* 自定义滚动条（作用于任何带 .scrollbar-thin 的容器） */
-.scrollbar-thin::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.scrollbar-thin::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.scrollbar-thin::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 3px;
-}
-
-.scrollbar-thin::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-/* 全局滚动条（作用于 body 与普通容器） */
+/* 滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -71,54 +50,16 @@ body {
   background: var(--border-hover);
 }
 
-/* 消息淡入动画 */
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
-.animate-fadeIn {
-  animation: fadeIn 0.3s ease-out forwards;
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
 }
 
-/* 脉冲动画 */
-@keyframes pulse-glow {
-  0%,
-  100% {
-    box-shadow: 0 0 5px rgba(234, 179, 8, 0.4);
-  }
-  50% {
-    box-shadow: 0 0 18px rgba(234, 179, 8, 0.7);
-  }
-}
-
-/* 渐变背景动画（保留备用，当前界面不再使用） */
-@keyframes gradient-shift {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-
-/* 打字机光标效果（保留备用） */
-@keyframes cursor-blink {
-  0%,
-  50% {
-    opacity: 1;
-  }
-  51%,
-  100% {
-    opacity: 0;
-  }
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
 }

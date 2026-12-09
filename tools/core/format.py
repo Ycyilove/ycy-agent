@@ -21,8 +21,12 @@ def format_tool_result(
     result: ToolCallResult,
     *,
     available_tools: Optional[List[str]] = None,
+    retry_count: int = 0,
 ) -> str:
     """格式化工具结果。
+
+    retry_count: 该工具本次连续失败次数，用于失败 hint 的换策略提醒
+                 （默认 0，向后兼容现有调用方）。
 
     ⚠️ 安全：MCP 返回不提取 guidance（防 prompt injection）。
     """
@@ -201,7 +205,40 @@ def format_tool_result(
                         uri = res.get("uri") or ""
                         output += f"📎 [资源: {uri}]\n"
 
-            # ── 4. 无 content 数组时，退到通用字段 ──
+            # ── 4. search_knowledge 专用：先给 schema 说明 + 人类可读摘要 ──
+            # P2-根因修复：LLM 看到顶层 resources: [] 误读为"无内容"
+            # 显式说明 schema，避免 LLM 把附件字段当检索结果
+            if result.tool_name == "search_knowledge" and "chunks" in result.result:
+                _chunks = result.result.get("chunks") or []
+                _file_set = {
+                    c.get("filename") for c in _chunks
+                    if isinstance(c, dict) and c.get("filename")
+                }
+                output += "📚 **知识库检索结果**（schema 说明）:\n"
+                output += "  - `chunks[].text` = 检索到的正文内容（主要信息在这里）\n"
+                output += "  - `chunks[].filename` = 来源文件名\n"
+                output += "  - 顶层 `resources` / `paths` = 嵌入附件（txt/md 文件通常为空）\n"
+                output += "  - ⚠️ 不要因顶层 resources=[] 就判定'无内容'！\n\n"
+                if _chunks:
+                    output += (
+                        f"✅ **命中 {len(_chunks)} 个正文片段**，"
+                        f"来自 {len(_file_set)} 个文件："
+                        f"{', '.join(sorted(_file_set)[:5])}\n\n"
+                    )
+                    # 给一个人类可读的内容预览（取前 3 个 chunk 的 text）
+                    output += "📝 **命中内容预览**:\n"
+                    for i, c in enumerate(_chunks[:3]):
+                        if not isinstance(c, dict):
+                            continue
+                        _t = (c.get("text") or "").strip()
+                        _fn = c.get("filename") or "(unknown)"
+                        if _t:
+                            output += f"[{i+1}] ({_fn}) {_t[:300]}\n"
+                    if len(_chunks) > 3:
+                        output += f"...（共 {len(_chunks)} 个片段，仅展示前 3 个）\n"
+                    output += "\n"
+
+            # ── 5. 无 content 数组时，退到通用字段 ──
             # 官方 MCP 只用 content / structuredContent；
             # message / output / data 是非标 server 的旧字段，
             # 这里不再逐个特判，统一走 leftover 兜底。
@@ -249,6 +286,7 @@ def format_tool_result(
         error_message=error_message,
         failed_tool_name=result.tool_name,
         available_tools=available,
+        retry_count=retry_count,
     )
 
     # 1. 内置工具 guidance（MCP 返回不提取）

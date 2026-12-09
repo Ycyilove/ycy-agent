@@ -1,0 +1,3 @@
+python -m uvicorn backend.app:app --reload
+
+**/.refactor_bak*

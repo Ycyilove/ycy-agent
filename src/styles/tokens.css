@@ -1,23 +1,38 @@
+/* 设计令牌 — 深色主题
+ * 由 App.jsx 顶部导入，全局生效。
+ * 任何颜色/尺寸/间距改动都在这里统一修改。 */
+
 :root {
+  /* 背景 */
   --bg: #0A0A0A;
   --surface: #141414;
   --surface-2: #1A1A1A;
+
+  /* 边框 */
   --border: #262626;
   --border-hover: #333333;
+
+  /* 文字 */
   --text: #EDEDED;
   --muted: #8F8F8F;
   --dim: #525252;
+
+  /* 强调 */
   --accent: #EAB308;
   --accent-hover: #FACC15;
+
+  /* 语义 */
   --danger: #EF4444;
   --danger-hover: #DC2626;
   --success: #22C55E;
   --warning: #EAB308;
 
+  /* 圆角 */
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 8px;
 
+  /* 间距 */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -25,47 +40,31 @@
   --space-5: 20px;
   --space-6: 24px;
 
+  /* 布局 */
   --sidebar-w: 240px;
   --right-w: 300px;
   --topbar-h: 48px;
 
+  /* 字体 */
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Microsoft YaHei", sans-serif;
   --font-mono: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
 }
 
+/* ── 全局重置 ── */
 * {
   box-sizing: border-box;
 }
 
 body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.6;
-  -webkit-font-smoothing: antialiased;
 }
 
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
+/* ── 微交互动画 ── */
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 3px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: var(--border-hover);
-}
-
+/* 内容淡入（步骤出现、面板打开） */
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -76,7 +75,12 @@ body {
     transform: translateY(0);
   }
 }
-
 .animate-fade-in {
   animation: fade-in 0.2s ease-out;
+}
+
+/* 状态点忙碌脉冲 */
+@keyframes status-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }

@@ -108,8 +108,9 @@ _PATH_KEYS = ("file_path", "path", "old_path", "output_path", "directory")
 
 
 def _is_write_tool(tool_name: str) -> bool:
-    lower = (tool_name or "").lower()
-    return any(h in lower for h in _WRITE_TOOL_HINTS)
+    """判定写类工具。委托给统一安全策略，避免与 gateway 判定漂移。"""
+    from tools.security.policy import get_policy
+    return get_policy().classify(tool_name).is_write
 
 
 
@@ -147,6 +148,49 @@ def _extract_paths_from_text(text: str) -> List[str]:
             seen.add(p)
             result.append(p)
     return result
+
+
+# ── 意图结构化抽取（P2 改进）──
+# 原实现把整句消息截断 500 字当 user_intent，噪声大、召回时只能取 1 条。
+# 这里做轻量结构化：过滤寒暄/无信息量问句，抽取 action + object + constraint。
+_FILLER_PATTERNS = (
+    "你好", "谢谢", "好的", "嗯", "请问", "帮我", "麻烦", "在吗",
+    "hello", "hi ", "thanks", "ok ", "please",
+)
+
+# 用户偏好/约束信号词 → 这类消息作为高价值事实保留
+_PREFERENCE_SIGNALS = (
+    "喜欢", "不喜欢", "偏好", "习惯", "一直", "总是", "从来",
+    "不要", "别", "必须", "必须得", "要求", "希望", "记住",
+    "以后", "以后都", "默认", "instead", "always", "never", "prefer",
+)
+
+
+def _extract_structured_intent(text: str, max_chars: int = 200) -> Optional[str]:
+    """从用户消息抽取结构化意图。无信息量返回 None。
+
+    规则（零 LLM 成本）：
+        - 纯寒暄 / 过短 → 丢弃
+        - 含偏好信号 → 整句保留（这是高价值长期事实），标注 [偏好]
+        - 其余 → 截断到 max_chars，去除首尾语气词
+    """
+    if not text:
+        return None
+    t = text.strip()
+    if len(t) < 4:
+        return None
+
+    lowered = t.lower()
+    # 纯填充语（去掉已知填充词后为空）
+    core = lowered
+    for w in _FILLER_PATTERNS:
+        core = core.replace(w, " ")
+    if not re.search(r"[\u4e00-\u9fff\w]", core):
+        return None
+
+    if any(sig in lowered for sig in _PREFERENCE_SIGNALS):
+        return f"[偏好] {t[:max_chars]}"
+    return t[:max_chars]
 
 
 def _extract_paths_from_params(tool_name: str, params: Dict[str, Any]) -> List[str]:
@@ -350,7 +394,29 @@ async def wait_until_ready(timeout: float = 60.0) -> bool:
 # 写入
 # ─────────────────────────────────────────────────────────────
 
-def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
+def get_user_id() -> str:
+    """跨会话的用户标识。
+
+    默认用固定值（单用户本地部署场景），可通过 MEM0_USER_ID 配置覆盖。
+    偏好类事实写入这个 user_id，实现跨会话沉淀；
+    会话事实仍用 session_id，两者隔离。
+    """
+    try:
+        cfg = _mem0_cfg()
+        uid = getattr(cfg, "MEM0_USER_ID", "") or os.getenv("MEM0_USER_ID", "")
+        if uid:
+            return str(uid)
+    except Exception:
+        pass
+    return "__default_user__"
+
+
+def _add_fact(
+    session_id: str, fact: str, fact_type: str,
+    *, user_id: Optional[str] = None,
+) -> None:
+    """写入事实。user_id 不传时用 session_id（向后兼容会话级事实）。"""
+    _uid = user_id or session_id
     if not _enabled or _memory is None:
         logger.info(
             "[mem0] _add_fact 跳过：enabled=%r memory=%r",
@@ -377,7 +443,7 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
         # 去重：同一 session 下同类型同内容只写一次
         try:
             existing = _memory.get_all(
-                filters={"user_id": session_id}, limit=200,
+                filters={"user_id": _uid}, limit=200,
             )
             for t in _iter_results(existing):
                 if t == fact:
@@ -400,9 +466,9 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
         )
         _memory.add(
             [{"role": "user", "content": fact}],
-            user_id=session_id,
+            user_id=_uid,
             infer=False,
-            metadata={"fact_type": fact_type},
+            metadata={"fact_type": fact_type, "session_id": session_id},
         )
         record_add(
             session_id=session_id,
@@ -499,9 +565,19 @@ def remember_user_message(session_id: str, message: str) -> None:
     for p in _dedup(_extract_paths_from_text(text)):
         _add_fact(session_id, p, "file_path")
 
-    # 2. 用户意图事实（截断 500 字符，避免超长）
-    intent = text[:500]
-    _add_fact(session_id, intent, "user_intent")
+    # 2. 结构化用户意图（P2 改进：过滤寒暄 + 偏好标注）
+    intent = _extract_structured_intent(text)
+    if intent is None:
+        record_skip(
+            reason="intent_filler_filtered", tool_name=None,
+            params={"text": text[:100]},
+        )
+        return
+    # 偏好类事实：既写会话维度，也沉淀到跨会话 user 维度
+    fact_type = "user_profile" if intent.startswith("[偏好]") else "user_intent"
+    _add_fact(session_id, intent, fact_type)
+    if fact_type == "user_profile":
+        remember_preference(session_id, intent)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -612,29 +688,127 @@ def recall_recent_facts(session_id: str, limit: int = 8) -> List[str]:
         record_recall(session_id=session_id, limit=limit, results=[])
         return []
 
-    out: List[str] = []
-    seen = set()
-    intent_count = 0  # 通用：user_intent 只取最近 1 条（避免多轮意图污染）
+    # P2 改进：
+    #   原逻辑 user_intent 只保留最近 1 条（intent_count>=1 跳过），历史意图被丢弃。
+    #   改为：路径事实全部保留；非路径事实按价值排序——
+    #     [偏好]/user_profile 类高价值优先，普通意图按最近顺序，全局去重。
     import re as _re
+
+    def _norm_fact(text: str) -> str:
+        """归一化用于去重：小写、去首尾空白、压缩空白与常见标点。"""
+        t = (text or "").strip().lower()
+        t = _re.sub(r"[\s，。、；;,.!?！？\"'“”‘’]+", "", t)
+        return t
+
+    paths: List[str] = []
+    profiles: List[str] = []   # [偏好] 标注的高价值事实
+    intents: List[str] = []
+    seen = set()
+
     for t in texts:
-        if t in seen:
-            if t.startswith("[DELETED] "):
-                continue
+        if not t:
             continue
-        seen.add(t)
-        is_path = bool(_re.match(r"^[A-Za-z]:[\\/]|^/", t))
-        if not is_path:
-            if len(t) < 10:
-                continue
-            if intent_count >= 1:
-                continue
-            intent_count += 1
-        out.append(t)
-        if len(out) >= limit:
-            break
+        key = _norm_fact(t)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if _re.match(r"^[A-Za-z]:[\\/]|^/", t):
+            if len(paths) < 3:
+                paths.append(t)
+        elif t.startswith("[偏好]"):
+            if len(profiles) < 3:
+                profiles.append(t)
+        else:
+            intents.append(t)
+
+    # 配额：偏好优先（跨会话价值最高）→ 路径 → 普通意图；
+    # 每类设上限，避免单一类别（尤其是路径）挤占全部召回名额。
+    ordered = profiles + paths + intents
+    out = ordered[:limit]
 
     record_recall(session_id=session_id, limit=limit, results=out)
     return out
+
+
+# ─────────────────────────────────────────────────────────────
+# 跨会话偏好（user_id 维度）
+# ─────────────────────────────────────────────────────────────
+
+def remember_preference(session_id: str, preference: str) -> bool:
+    """沉淀一条跨会话的用户偏好/约束。
+
+    与会话事实隔离：写入 get_user_id() 维度，跨会话可见。
+    典型来源：用户说"我习惯用英文""以后不要生成 PDF""默认用中文回答"。
+    """
+    if not _enabled or _memory is None or not preference:
+        record_skip(
+            reason="remember_preference_skipped", tool_name=None,
+            params={"enabled": _enabled, "has_memory": _memory is not None},
+        )
+        return False
+    text = str(preference).strip()
+    if not text or len(text) > 500:
+        return False
+    # 统一加前缀，召回时易区分
+    if not text.startswith("[偏好]"):
+        text = f"[偏好] {text}"
+    _add_fact(session_id, text, "user_profile", user_id=get_user_id())
+    return True
+
+
+def recall_preferences(limit: int = 10) -> List[str]:
+    """召回跨会话的用户偏好（不依赖 session_id）。"""
+    if not _enabled or _memory is None:
+        return []
+    uid = get_user_id()
+    out: List[str] = []
+    try:
+        if hasattr(_memory, "get_all"):
+            try:
+                hits = _memory.get_all(filters={"user_id": uid}, limit=limit * 3)
+            except TypeError:
+                hits = _memory.get_all(user_id=uid, limit=limit * 3)
+        else:
+            hits = _memory.search(query="preference", user_id=uid, limit=limit * 3)
+        seen = set()
+        for t in _iter_results(hits):
+            if not t:
+                continue
+            # 归一化去重：避免 "记得用中文" 与 "记得用中文。" 重复注入
+            key = re.sub(
+                r"[\s，。、；;,.!?！？\"'“”‘’]+", "", t.strip().lower()
+            )
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if t.startswith("[偏好]"):
+                out.append(t)
+            if len(out) >= limit:
+                break
+    except Exception:
+        logger.exception("[mem0] recall_preferences 失败")
+    return out
+
+
+def clear_preferences() -> int:
+    """清空跨会话偏好（用户主动要求遗忘时调用）。
+
+    注意：mem0 当前 API 无按内容单条删除，此处退化为删除该 user 的全部事实，
+    返回受影响条数。若需精细删除，需升级 mem0 或改用带 metadata 过滤的存储。
+    """
+    if not _enabled or _memory is None:
+        return 0
+    uid = get_user_id()
+    try:
+        hits = _memory.get_all(filters={"user_id": uid}, limit=1000)
+        count = len(_iter_results(hits))
+        _memory.delete_all(user_id=uid)
+        logger.warning("[mem0] 已清空 user=%s 的全部 %d 条事实", uid, count)
+        return count
+    except Exception:
+        logger.exception("[mem0] clear_preferences failed")
+        return 0
+
 
 def shutdown() -> None:
     """显式关闭 mem0 的 Qdrant 客户端，避免 __del__ 在解释器关闭时崩。

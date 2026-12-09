@@ -13,6 +13,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MIN_SCORE = 0.5
 
+# domain 关键词表：frame.domain → 命中词
+_DOMAIN_KEYWORDS = {
+    "news": ("news", "新闻", "headline"),
+    "sports": ("sport", "体育", "match", "score"),
+    "file": ("file", "文件", "path", "directory"),
+    "web": ("web", "网页", "http", "url", "fetch"),
+    "code": ("code", "代码", "function", "script"),
+}
+
 
 def search_intents(
     query: str,
@@ -22,8 +31,14 @@ def search_intents(
     per_server_cap: int = 3,
     min_score: float = DEFAULT_MIN_SCORE,
     frame: Any = None,
+    domain_hard_filter: bool = False,
 ) -> List[Dict[str, Any]]:
     """语义检索工具索引，返回按 server 聚合的候选。
+
+    domain_hard_filter:
+        True  → frame.domain 明确且候选文本不含该领域关键词时，直接剔除，
+                避免跨领域工具误导工具选择（推荐，默认关闭保持兼容）。
+        False → 仅对不匹配候选降权 0.8（原行为）。
 
     Returns:
         [{server_name, top_score, matched_tools: [{tool_name, score, text}]}, ...]
@@ -70,20 +85,26 @@ def search_intents(
         )
         return []
 
-    # 领域过滤（frame 有 domain 时降权）
+    # 领域过滤：硬过滤（剔除）或软降权（0.8），由 domain_hard_filter 控制
     if frame is not None and getattr(frame, "domain", "unknown") != "unknown":
-        _domain_kw = {
-            "news": ("news", "新闻", "headline"),
-            "sports": ("sport", "体育", "match", "score"),
-            "file": ("file", "文件", "path", "directory"),
-            "web": ("web", "网页", "http", "url", "fetch"),
-            "code": ("code", "代码", "function", "script"),
-        }.get(frame.domain, ())
+        _domain_kw = _DOMAIN_KEYWORDS.get(frame.domain, ())
         if _domain_kw:
-            for h in hits:
-                text_low = h["text"].lower()
-                if not any(kw in text_low for kw in _domain_kw):
-                    h["score"] *= 0.8
+            if domain_hard_filter:
+                hits = [
+                    h for h in hits
+                    if any(kw in h["text"].lower() for kw in _domain_kw)
+                ]
+                if not hits:
+                    logger.info(
+                        "[intent_search] domain hard filter removed all hits "
+                        "for domain=%r", frame.domain,
+                    )
+                    return []
+            else:
+                for h in hits:
+                    text_low = h["text"].lower()
+                    if not any(kw in text_low for kw in _domain_kw):
+                        h["score"] *= 0.8
 
     by_server: Dict[str, List[Dict[str, Any]]] = {}
     for h in hits:

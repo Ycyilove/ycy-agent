@@ -83,11 +83,20 @@ MEM0_ENABLED = os.getenv('MEM0_ENABLED', 'true').lower() in ('1', 'true', 'yes')
 MEM0_API_KEY = os.getenv('MEM0_API_KEY', '')
 MEM0_CONFIG = os.getenv('MEM0_CONFIG', '')
 
-# ── E2B 沙箱 ──
-# 开关：SANDBOX_BACKEND=e2b 且 E2B_API_KEY 非空时才启用；否则走本地沙箱
+# ── 沙箱后端 ──
+# e2b    → E2B 云端微 VM（需 E2B_API_KEY）
+# docker → 本地 Docker 容器（内核级隔离）
+# local  → 优先 Docker，不可用时无沙箱（绝不用本地 exec）
 SANDBOX_BACKEND = os.getenv('SANDBOX_BACKEND', 'local')
 E2B_API_KEY = os.getenv('E2B_API_KEY', '')
 E2B_TEMPLATE = os.getenv('E2B_TEMPLATE', 'base')   # 预留给 JSON 覆盖
+
+# 本地 Docker 沙箱配置
+DOCKER_IMAGE = os.getenv('DOCKER_IMAGE', 'python:3.11-slim')
+DOCKER_MEMORY = os.getenv('DOCKER_MEMORY', '512m')
+DOCKER_CPU = float(os.getenv('DOCKER_CPU', '1.0'))
+DOCKER_NETWORK = os.getenv('DOCKER_NETWORK', 'none')  # none = 禁止网络
+DOCKER_TIMEOUT = int(os.getenv('DOCKER_TIMEOUT', '30'))  # 容器启动+执行余量
 
 ALLOWED_CORS_ORIGINS = [
     'http://localhost:5173',
@@ -130,6 +139,22 @@ RAG_CONTEXTUAL_MIN_CHARS = int(os.getenv('RAG_CONTEXTUAL_MIN_CHARS', '80'))
 # 单次 prompt 的字符预算（字符比 token 好估算）
 # 24000 字符 ≈ 中文 16000 token / 英文 6000 token
 LLM_PROMPT_BUDGET_CHARS = int(os.getenv('LLM_PROMPT_BUDGET_CHARS', '24000'))
+
+# 单次 prompt 的 token 硬预算（字符预算之外的二次护栏，
+# 防止中文长历史把 8K/16K context 模型撑爆）
+LLM_PROMPT_BUDGET_TOKENS = int(os.getenv('LLM_PROMPT_BUDGET_TOKENS', '8000'))
+
+# LLM 生成参数（此前 max_tokens=2048 硬编码，长回答会被截断）
+LLM_MAX_TOKENS = int(os.getenv('LLM_MAX_TOKENS', '4096'))
+LLM_TEMPERATURE = float(os.getenv('LLM_TEMPERATURE', '0.7'))
+
+# 模型上下文窗口（用于 ContextGovernor 预算；缺省保守 32K）
+LLM_CONTEXT_WINDOW = int(os.getenv('LLM_CONTEXT_WINDOW', '32768'))
+
+# 是否允许 L2 语义摘要（额外的 LLM 调用，可在小模型/低成本场景关闭）
+LLM_SUMMARY_ENABLED = os.getenv('LLM_SUMMARY_ENABLED', 'true').lower() in (
+    '1', 'true', 'yes', 'on',
+)
 
 # history 占总预算的比例（history 是最大变量）
 LLM_HISTORY_BUDGET_RATIO = float(os.getenv('LLM_HISTORY_BUDGET_RATIO', '0.4'))

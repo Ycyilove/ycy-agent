@@ -14,6 +14,7 @@ _logger = logging.getLogger(__name__)
 from tools.builtin.data.csv import read_csv, analyze_csv, write_csv  # noqa: E402,F401
 from tools.builtin.data.excel import read_excel  # noqa: E402,F401
 from tools.builtin.fs.file import (  # noqa: E402,F401
+
     list_files,
     rename_file,
     convert_file_format,
@@ -70,6 +71,41 @@ from tools.builtin.exec.python import run_python_code  # noqa: E402,F401
 from tools.builtin.exec.tests import run_tests  # noqa: E402,F401
 from tools.discovery import mcp_discovery  # noqa: E402,F401
 from tools.discovery.skills.loader import reload_skills as _reload_skills  # noqa: E402
+
+# ── C 端通用工具集（系统 / 桌面，远程新增，路径已适配本地重构）──
+from tools.builtin.fs.system import (  # noqa: E402,F401
+    list_processes, find_process, kill_process, launch_app, get_system_info,
+)
+from tools.builtin.fs.desktop import (  # noqa: E402,F401
+    get_clipboard, set_clipboard, send_notification,
+)
+from tools.builtin.fs.shell import run_command  # noqa: E402,F401  generic 兜底工具
+from tools.builtin.fs.memory_tools import (  # noqa: E402,F401
+    remember_preference, recall_preferences_tool, clear_preferences_tool,
+)
+
+
+def _register_sandbox_if_available() -> None:
+    """沙箱后端不可用时撤销 run_python_code 注册（远程改进，路径已适配本地）。"""
+    try:
+        from tools.builtin.exec.python import is_backend_available
+        from infra.sandbox import get_backend_status
+    except Exception:
+        _logger.exception("[loader] sandbox 状态检查失败，保留 run_python_code 注册")
+        return
+    status = get_backend_status()
+    if is_backend_available():
+        _logger.info("[loader] run_python_code 已注册（沙箱后端=%s）", status["backend"])
+    else:
+        get_registry().unregister("run_python_code")
+        _logger.warning(
+            "[loader] run_python_code 未注册：无可用沙箱后端（%s）。"
+            "可配置 E2B_API_KEY 或安装 Docker 后重启。",
+            status.get("reason") or "未配置",
+        )
+
+
+_register_sandbox_if_available()
 
 
 def load_all_tools():
@@ -132,5 +168,11 @@ __all__ = [
     'mysql_count',
     'run_python_code',
     'run_tests',
+    # C 端系统 / 桌面工具
+    'list_processes', 'find_process', 'kill_process', 'launch_app', 'get_system_info',
+    'get_clipboard', 'set_clipboard', 'send_notification',
+    'run_command',
+    'remember_preference', 'recall_preferences_tool', 'clear_preferences_tool',
+
     'load_all_tools',
 ]

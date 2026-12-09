@@ -136,7 +136,7 @@ def create_agent_router(
         action: str = Form('deny'),
         session_id: str = Form(...),
     ):
-        if action not in ('allow', 'deny', 'allow-always'):
+        if action not in ('allow', 'allow-session', 'deny', 'allow-always'):
             raise HTTPException(status_code=400, detail='action 非法')
 
         # 校验 task 归属

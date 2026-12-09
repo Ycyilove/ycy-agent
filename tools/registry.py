@@ -104,6 +104,11 @@ class ToolMetadata:
     # capability_tags 决定"是否被 search_and_connect_mcp 命中"。
     # 例：("generate", "presentation", "ppt", "slides", "deck")
     capability_tags: tuple = ()
+    # generality: 工具边界清晰度，用于分层召回。
+    #   specific —— 单一职责（read_pdf / kill_process），走语义相似度召回
+    #   generic  —— 跨域通用（shell/run_command），走保底配额，不参与相似度竞争
+    # 显式声明而非靠 embedding 猜，解决通用工具"什么都不专精→召回率低"的结构性问题。
+    generality: str = "specific"
 
 
 class ToolRegistry:
@@ -126,7 +131,8 @@ class ToolRegistry:
                  resource_kinds: List[str] = None,
                  required: List[str] = None,
                  essential_when: tuple = (),
-                 capability_tags: tuple = ()):
+                 capability_tags: tuple = (),
+                 generality: str = "specific"):
         """工具注册装饰器（支持 required 显式声明）"""
         def decorator(func: Callable):
             tool_name = name or func.__name__
@@ -172,6 +178,7 @@ class ToolRegistry:
                 resource_kinds=resource_kinds,
                 essential_when=essential_when,
                 capability_tags=capability_tags,
+                generality=generality,
             )
 
             @wraps(func)
@@ -200,6 +207,7 @@ class ToolRegistry:
         trust_level: int = 0,
         essential_when: tuple = (),
         capability_tags: tuple = (),
+        generality: str = "specific",
     ) -> Callable:
         if input_schema is None and parameters:
             input_schema = _build_input_schema(parameters, required)
@@ -237,6 +245,7 @@ class ToolRegistry:
             trust_level=trust_level,
             essential_when=_ess,
             capability_tags=_caps,
+            generality=generality,
         )
         return func
         
@@ -273,6 +282,11 @@ class ToolRegistry:
                 "category": meta.category,
                 "danger_level": meta.danger_level,
                 "origin": meta.origin,
+                "capability_tags": list(meta.capability_tags or ()),
+                "generality": meta.generality or "specific",
+                "essential_when": list(meta.essential_when or ()),
+                "idempotent": meta.idempotent,
+                "trust_level": meta.trust_level,
             })
         return descriptions
 
@@ -308,7 +322,8 @@ def tool(name: str = None, description: str = "",
          resource_kinds: List[str] = None,
          required: List[str] = None,
          essential_when: tuple = (),
-         capability_tags: tuple = ()):
+         capability_tags: tuple = (),
+         generality: str = "specific"):
     """工具注册装饰器（简写）
 
     required: 显式声明必填参数名列表。为空时用函数注解推断（无默认值者）。
@@ -327,6 +342,7 @@ def tool(name: str = None, description: str = "",
         required=required,
         essential_when=essential_when,
         capability_tags=capability_tags,
+        generality=generality,
     )
 
 

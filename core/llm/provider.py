@@ -25,26 +25,52 @@ def _cfg():
     return cfg
 
 
+def _read_number(cfg, name: str, default, cast):
+    """从配置读数值；缺失/非法（含测试用 Mock 属性）时返回默认值。"""
+    try:
+        value = getattr(cfg, name, None)
+        if value is None:
+            return default
+        return cast(value)
+    except (TypeError, ValueError):
+        return default
+
+
 from .local_model import get_local_model_service, ModelSource
 
 
-class ContextLengthExceeded(RuntimeError):
-    pass
+# 统一异常定义在 core.ports，此处 re-export 保持旧 import 兼容。
+from core.ports import ContextLengthExceeded
 
 
 class ModelScopeLLM:
-    def __init__(self, model: Optional[str] = None, temperature: float = 0.7, max_tokens: int = 2048):
+    """OpenAI-compatible online model or local model adapter.
+
+    关键设计：
+        - __init__ 不加载 langchain_openai，只声明 use_local
+        - 真正的加载发生在 generate / stream_generate 里
+        - 生成参数缺省时从配置读取（见 _read_number）
+    """
+
+    def __init__(self, model: Optional[str] = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None):
+        cfg = _cfg()
         if model is None:
-            model = _cfg().DEFAULT_MODEL
+            model = cfg.DEFAULT_MODEL
+        # 2026-12-09：生成参数不再硬编码，统一从配置读（缺省值保持兼容）
+        if temperature is None:
+            temperature = _read_number(cfg, "LLM_TEMPERATURE", 0.7, float)
+        if max_tokens is None:
+            max_tokens = _read_number(cfg, "LLM_MAX_TOKENS", 4096, int)
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.use_local = _cfg().MODEL_SOURCE == ModelSource.LOCAL
+        self.use_local = cfg.MODEL_SOURCE == ModelSource.LOCAL
+        # Decider 用该标记做限流退避，保留本地重构新增的属性
         self.is_rate_limited = self._is_rate_limited_model(model)
-        self.llm = None
+        self.llm = None          # 延迟到首次使用
         self.local_service = None
         if self.use_local:
-            self.local_service = get_local_model_service(_cfg().LOCAL_MODEL_CONFIG)
+            self.local_service = get_local_model_service(cfg.LOCAL_MODEL_CONFIG)
 
     @staticmethod
     def _is_rate_limited_model(model: str) -> bool:
@@ -88,7 +114,7 @@ class ModelScopeLLM:
             max_tokens=self.max_tokens,
             api_key=_api_key,
             base_url=_base_url,
-            max_retries=0,  # disabled; retries handled in Decider
+            max_retries=0,  # 重试统一由 Decider 处理
             timeout=120,
         )
 
@@ -195,8 +221,10 @@ class ModelScopeLLM:
                 if chunk.content:
                     yield f"data: {json.dumps({'text': chunk.content}, ensure_ascii=False)}\n\n"
         except Exception as error:
+            # 上下文超限抛给上层做压缩重试；其余错误直接抛出，不在这里发 error SSE
             self._raise_if_context(error)
             raise
+        # 不在 finally 里 yield（close() 时抛 RuntimeError）
         yield "data: [DONE]\n\n"
 
     def _add_mode_prompt(self, messages, mode="quick"):

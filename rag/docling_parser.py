@@ -508,6 +508,241 @@ class DoclingParser:
         return chunks
 
     @staticmethod
+    def _headings_from(c):
+        """从 chunk 提取 headings 元组（跨多个后处理方法复用）。"""
+        meta = getattr(c, "meta", None)
+        return tuple(getattr(meta, "headings", None) or [])
+
+    # ── 以下 5 个方法是 parse_to_chunks PDF 专属后处理 ──
+    # （之前某次重构遗漏了定义，导致 AttributeError）
+
+    @staticmethod
+    def _quality_score(chunks, file_path: str) -> float:
+        """评估 chunk 质量：文本密度 + 碎片化惩罚 + 标题清晰度。
+
+        返回 0-1 分数。阈值 0.75 用于短路 Docling（阶段 3）。
+        """
+        if not chunks:
+            return 0.0
+
+        # 1. 文本覆盖率：chunk 总字符数 vs 文件大小（PDF 是二进制，退用 chunk 自身均值）
+        lens = [len(getattr(c, "text", "") or "") for c in chunks]
+        avg_len = sum(lens) / len(lens) if lens else 0
+
+        # 2. 碎片化惩罚：太多 < 50 字 chunk → 减分
+        tiny = sum(1 for l in lens if l < 50)
+        tiny_ratio = tiny / len(lens) if lens else 0
+
+        # 3. 标题清晰度：有 headings 的 chunk 占比
+        has_heading = sum(
+            1 for c in chunks
+            if getattr(getattr(c, "meta", None), "headings", None)
+        )
+        heading_ratio = has_heading / len(chunks) if chunks else 0
+
+        # 4. 空 chunk 惩罚
+        empty = sum(1 for l in lens if l == 0)
+        empty_penalty = empty / len(chunks) if chunks else 0
+
+        # 加权打分
+        score = (
+            min(1.0, avg_len / 300) * 0.4
+            + heading_ratio * 0.3
+            + (1 - tiny_ratio) * 0.25
+            + (1 - empty_penalty) * 0.05
+        )
+        return round(score, 3)
+
+    @staticmethod
+    def _repair_fragmented_chunks(chunks, file_path: str):
+        """合并过短的相邻 chunk（< 80 字）。同 heading 且合并后 <= 600 字才合并。"""
+        if not chunks:
+            return chunks
+
+        MIN_LEN = 80
+        MAX_AFTER = 600
+
+        merged = []
+        buffer = None
+        for c in chunks:
+            if buffer is None:
+                buffer = c
+                continue
+            buf_len = len(getattr(buffer, "text", "") or "")
+            cur_len = len(getattr(c, "text", "") or "")
+            same_heading = DoclingParser._headings_from(buffer) == DoclingParser._headings_from(c)
+
+            if buf_len < MIN_LEN and same_heading and buf_len + cur_len <= MAX_AFTER:
+                buffer.text = (buffer.text or "") + "\n" + (c.text or "")
+            else:
+                merged.append(buffer)
+                buffer = c
+        if buffer is not None:
+            merged.append(buffer)
+
+        if len(merged) != len(chunks):
+            logger.info(
+                "[dsh][docling] _repair_fragmented: %d → %d chunks",
+                len(chunks), len(merged),
+            )
+        return merged
+
+    @staticmethod
+    def _merge_cross_page_chunks(chunks):
+        """把同一 heading 下跨页相邻 chunk 合并（PDF 特有）。
+
+        非 PDF 场景（无 page_numbers）直接原样返回。
+        """
+        if not chunks or len(chunks) < 2:
+            return chunks
+
+        def _pages(c):
+            meta = getattr(c, "meta", None)
+            return list(getattr(meta, "page_numbers", None) or []) if meta else []
+
+        # 如果所有 chunk 都没页码 → 非 PDF 场景，跳过
+        has_any_page = any(_pages(c) for c in chunks)
+        if not has_any_page:
+            return chunks
+
+        merged = []
+        i = 0
+        while i < len(chunks):
+            cur = chunks[i]
+            cur_heading = DoclingParser._headings_from(cur)
+            cur_pages = set(_pages(cur))
+            cur_text = getattr(cur, "text", "") or ""
+
+            # 看后面几个是否同 heading + 页码相邻
+            j = i + 1
+            while j < len(chunks):
+                nxt = chunks[j]
+                nxt_heading = DoclingParser._headings_from(nxt)
+                nxt_pages = set(_pages(nxt))
+                nxt_text = getattr(nxt, "text", "") or ""
+
+                if cur_heading == nxt_heading and (nxt_pages - cur_pages):
+                    # 页码有交集（说明相邻跨页）
+                    cur_text += "\n" + nxt_text
+                    cur_pages |= nxt_pages
+                    j += 1
+                else:
+                    break
+
+            if j > i + 1:
+                # 构造合并 chunk（保持原类型）
+                class _Meta:
+                    def __init__(self, headings, heading_levels, page_numbers):
+                        self.headings = list(headings)
+                        self.heading_levels = list(
+                            getattr(getattr(cur, "meta", None), "heading_levels", [])
+                            or []
+                        )
+                        self.page_numbers = sorted(cur_pages)
+                        self.doc_items = []
+
+                class _Chunk:
+                    def __init__(self, text, meta):
+                        self.text = text
+                        self.meta = meta
+
+                cur_meta_obj = getattr(cur, "meta", None)
+                merged_chunk = _Chunk(
+                    cur_text,
+                    _Meta(
+                        cur_heading,
+                        getattr(cur_meta_obj, "heading_levels", []) if cur_meta_obj else [],
+                        sorted(cur_pages),
+                    ),
+                )
+                merged.append(merged_chunk)
+            else:
+                merged.append(cur)
+            i = j
+
+        if len(merged) != len(chunks):
+            logger.info(
+                "[dsh][docling] _merge_cross_page: %d → %d chunks",
+                len(chunks), len(merged),
+            )
+        return merged
+
+    @staticmethod
+    def _integrity_check(chunks, file_path: str) -> bool:
+        """校验 chunk 合理性。失败信号：空、几乎全空、或总数异常少。"""
+        if not chunks:
+            return False
+        total = sum(len(getattr(c, "text", "") or "") for c in chunks)
+        if total < 10:
+            logger.warning("[dsh][docling] integrity: 总文本只有 %d 字", total)
+            return False
+        empty = sum(1 for c in chunks if not (getattr(c, "text", "") or "").strip())
+        if empty > len(chunks) * 0.5:
+            logger.warning(
+                "[dsh][docling] integrity: %.0f%% 空 chunk",
+                empty / len(chunks) * 100,
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _rechunk_from_pdf_text(file_path: str):
+        """兜底：直接用 PyMuPDF 提取 PDF 纯文本，再按段落/句子切分。
+
+        用于 Docling 失败或 integrity 不通过时的降级。
+        """
+        import fitz  # PyMuPDF
+
+        try:
+            doc = fitz.open(file_path)
+        except Exception:
+            logger.exception("[dsh][docling] rechunk: PyMuPDF 打开失败")
+            return []
+
+        try:
+            pages = []
+            for i, page in enumerate(doc):
+                text = page.get_text().strip()
+                if text:
+                    pages.append((i + 1, text))
+        finally:
+            doc.close()
+
+        if not pages:
+            logger.warning("[dsh][docling] rechunk: 无文本")
+            return []
+
+        # 合并所有页，用 TextChunker 切块
+        full = "\n\n".join(text for _, text in pages)
+        try:
+            from rag.text_chunker import TextChunker
+            chunker = TextChunker(chunk_size=500, overlap=100)
+            texts = chunker.chunk_text(full)
+        except Exception:
+            logger.exception("[dsh][docling] rechunk: TextChunker 失败")
+            # 终极兜底：按 500 字硬切
+            texts = [full[i:i + 500] for i in range(0, len(full), 400)]
+
+        # 包装成 Docling chunk 兼容结构
+        class _Meta:
+            def __init__(self, page_numbers):
+                self.headings = []
+                self.heading_levels = []
+                self.page_numbers = page_numbers
+                self.doc_items = []
+
+        class _Chunk:
+            def __init__(self, text, meta):
+                self.text = text
+                self.meta = meta
+
+        out = []
+        for t in texts:
+            out.append(_Chunk(t, _Meta([])))
+        logger.info("[dsh][docling] rechunk: %d chunks", len(out))
+        return out
+
+    @staticmethod
     def _headings_look_clean(fast_chunks) -> bool:
         """判断 parse_fast 的 heading 是否可信。
 

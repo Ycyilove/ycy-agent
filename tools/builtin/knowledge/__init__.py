@@ -205,7 +205,7 @@ def get_knowledge_resource(resource_id: str) -> Dict[str, Any]:
     required=["query"],
     examples=[
         "search_knowledge(query='summary of the design doc', top_k=15)",
-        "search_knowledge(query='杨灿垣所在团队的奖项', mode='record')",
+        "search_knowledge(query='张伟所在团队的奖项', mode='record')",
     ],
     category="knowledge",
     danger_level="safe",

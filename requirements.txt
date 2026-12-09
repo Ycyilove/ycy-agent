@@ -33,6 +33,11 @@ python-docx>=0.8.0
 # Excel 读写（不依赖 pandas）
 openpyxl>=3.1.0
 
+# 结构化文档解析（知识库扩展）
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+python-pptx>=0.6.23
+
 # 其他依赖
 anthropic>=0.18.0
 openai>=1.0.0
@@ -62,3 +67,11 @@ python-dotenv>=1.0.0
 docling-core>=2.0.0
 reportlab>=4.0
 python-pptx>=0.6
+
+# C 端通用工具集（系统/桌面能力）
+# psutil: 进程列举/系统信息更完整；未安装时自动降级到系统命令（tasklist/taskkill/ps）
+psutil>=5.9.0
+# pyperclip: 剪贴板读写；未安装时自动降级到 PowerShell/pbcopy/xclip
+pyperclip>=1.8.0
+# plyer: 跨平台系统通知；未安装时自动降级到平台命令
+plyer>=2.1.0

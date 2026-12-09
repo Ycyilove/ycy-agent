@@ -132,7 +132,7 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
           </button>
         )}
         <button
-          onClick={() => resolve('allow-always')}
+          onClick={() => resolve('allow-session')}
           disabled={busy || resolvedRef.current}
           className="ml-auto text-[11px] text-[var(--dim)] transition-colors hover:text-[var(--muted)] disabled:opacity-50"
         >

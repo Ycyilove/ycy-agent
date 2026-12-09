@@ -9,7 +9,12 @@ from core.task.stream_parser import StreamSplitter
 from .asset_resolve import resolve_assets
 from .fallback_search import run_fallback, should_fallback
 from .multimodal import is_multimodal  # noqa: F401
-from .prompt_build import build_answer_messages, inject_memory_intent
+from .prompt_build import (
+    build_answer_messages,
+    compress_answer_messages,
+    get_answer_budget_tokens,
+    inject_memory_intent,
+)
 from .provider_call import select_provider
 from .splitter_bridge import feed_provider, make_splitter
 
@@ -64,6 +69,8 @@ async def answer_stream(
     is_multi = bool(attachments and all(
         is_multimodal(a) for a in attachments
     ))
+    messages: Optional[List[Dict[str, str]]] = None
+    answer_budget = get_answer_budget_tokens()
     if is_multi:
         provider, _ = select_provider(
             attachments=attachments,
@@ -84,6 +91,8 @@ async def answer_stream(
             task_id=task_id,
             session_provider=session_provider,
         )
+        # 预压缩：把 messages 压进 token 预算，降低触发模型 context 上限的概率
+        messages = compress_answer_messages(messages, answer_budget)
         provider, _ = select_provider(
             attachments=attachments,
             message=message,
@@ -100,8 +109,82 @@ async def answer_stream(
         emit_step=emit_step,
     )
 
-    async for evt in feed_provider(provider, splitter, drain):
-        yield evt
+    # ── 流式生成 + 溢出恢复（压缩后重试一次）──
+    from core.ports import ContextLengthExceeded
+
+    _retried = False
+    while True:
+        try:
+            async for evt in feed_provider(provider, splitter, drain):
+                yield evt
+            break
+        except ContextLengthExceeded as exc:
+            if _retried or messages is None:
+                logger.warning(
+                    "[dsh][answer] context exceeded after compression retry: %s",
+                    exc,
+                )
+                thinking_text, answer_text = splitter.finalize()
+                for evt in drain():
+                    yield evt
+                yield emit_step(
+                    task_id,
+                    make_step(
+                        thinking_step_id, "思考过程", "done", "think",
+                        log=thinking_text,
+                    ),
+                )
+                yield sse_event(
+                    "error",
+                    message="上下文超限：已自动压缩并重试仍失败，请缩短任务或减少附件",
+                )
+                answer_text = answer_text or "（上下文超限，无法生成完整回答）"
+                yield emit_step(
+                    task_id,
+                    make_step(
+                        answer_step_id, "Agent 回复", "done", "answer",
+                        log=answer_text,
+                    ),
+                )
+                persist_task_status(task_id, "failed")
+                yield sse_event("done", task_status="failed")
+                return
+            _retried = True
+            answer_budget = max(1200, int(answer_budget * 0.6))
+            messages = compress_answer_messages(messages, answer_budget)
+            logger.info(
+                "[dsh][answer] context exceeded; compressed and retrying "
+                "(budget=%d tokens)", answer_budget,
+            )
+            # 压缩事件 SSE：让用户知道回答被压缩重试
+            yield emit_step(
+                task_id,
+                make_step(
+                    f"{task_id}:{turn_id}:compress",
+                    "上下文压缩",
+                    "done",
+                    "think",
+                    log=(
+                        "回答上下文超限，已按 token 预算压缩"
+                        f"（约 {answer_budget} tokens）后重试生成"
+                    ),
+                ),
+            )
+            # 重新开一个 splitter，避免残留半截状态
+            splitter, drain, answer_step_id, thinking_step_id = make_splitter(
+                task_id=task_id,
+                turn_id=turn_id,
+                make_step=make_step,
+                emit_step=emit_step,
+            )
+            provider, _ = select_provider(
+                attachments=attachments,
+                message=message,
+                messages=messages,
+                mode=mode,
+                multimodal_provider=multimodal_provider,
+                llm_provider=llm_provider,
+            )
 
     thinking_text, answer_text = splitter.finalize()
     for evt in drain():

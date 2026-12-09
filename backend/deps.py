@@ -43,6 +43,8 @@ _task_engine_lock = threading.Lock()
 
 
 def get_tool_shortlister():
+    # 重构后的编排层不再使用旧 ToolShortlister；
+    # 调优后的阈值已迁入 tools/discovery/semantics/index/strategies/shortlist.py。
     return None
 
 

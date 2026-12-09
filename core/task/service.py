@@ -353,8 +353,6 @@ class AgentTaskService:
             })
         return resources
 
-    @staticmethod
-
     # ────────── 流式回答 ──────────
 
     async def _stream_answer(
@@ -469,11 +467,15 @@ class AgentTaskService:
         from core.task.answer.prompt_build import trim_history
         prior = trim_history(prior, max_user_chars=600, max_assistant_chars=300)
 
+        from datetime import date
+        current_date = date.today().isoformat()
         messages = [ChatMessage(
             role="system",
             content=(
                 "You are an agent. Use tools to accomplish the user's goal. "
-                "Never fabricate results."
+                "Never fabricate results.\n"
+                f"Current date (system truth, not training knowledge): {current_date}. "
+                "Use it for 'today'/'latest'/'recent' queries and search parameters."
             ),
         )]
         for m in prior:
