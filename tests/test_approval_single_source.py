@@ -12,7 +12,7 @@ import time
 import pytest
 
 from core.contracts import RunContext, ToolIntent
-from core.tools.execution.approval_coordinator import SqliteApprovalCoordinator
+from core.execution import SqliteApprovalCoordinator
 
 
 def _ctx(task="t1", session="s1"):

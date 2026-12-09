@@ -1,6 +1,6 @@
 """Table-driven tests for DefaultPolicyEvaluator."""
 from core.contracts import PolicyDecisionKind, ToolIntent, RunContext
-from core.tools.execution.policy import DefaultPolicyEvaluator
+from core.execution import DefaultPolicyEvaluator
 
 
 class _Meta:

@@ -4,7 +4,7 @@ from core.contracts import (
     ToolIntent, ToolOutcome, ToolStatus, PolicyDecision, PolicyDecisionKind,
     ApprovalGrant, RunContext,
 )
-from core.tools.execution.gateway import ExecutionGateway
+from core.execution import ExecutionGateway
 
 
 class FakePolicy:

@@ -116,7 +116,7 @@ def get_task_engine():
         from core.task.executor import Executor
         from core.task.recorder import StepRecorder
         from core.task.verifier import ArtifactVerifier, LLMCompletionVerifier
-        from core.tools.execution import (
+        from core.execution import (
             ExecutionGateway, DefaultPolicyEvaluator,
             SqliteApprovalCoordinator, RegistryToolInvoker,
         )
@@ -205,6 +205,6 @@ def get_task_engine():
 def get_approvals():
     global _approvals
     if _approvals is None:
-        from core.tools.execution import SqliteApprovalCoordinator
+        from core.execution import SqliteApprovalCoordinator
         _approvals = SqliteApprovalCoordinator()
     return _approvals

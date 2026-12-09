@@ -4,7 +4,7 @@ import os
 import tempfile
 
 from core.contracts import ToolIntent, RunContext
-from core.tools.execution.approval_coordinator import SqliteApprovalCoordinator
+from core.execution import SqliteApprovalCoordinator
 
 
 def _ctx(task="t", session="s"):

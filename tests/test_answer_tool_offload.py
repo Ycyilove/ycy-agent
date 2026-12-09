@@ -11,7 +11,7 @@ import json
 from core.contracts import (
     RunContext, ChatMessage, ToolIntent, ToolOutcome, ToolStatus,
 )
-from core.tools.execution.gateway import _offload_if_large
+from core.execution.gateway import _offload_if_large
 
 
 def _ctx(task_id="task-offload-test"):

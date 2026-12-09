@@ -33,7 +33,7 @@ async def boot_all(
         from bootstrap.ports import wire_ports
         from core.memory import mem0_layer
         from tools.discovery.mcp_discovery import make_search_port
-        from core.tools.execution.approval_coordinator import SqliteApprovalCoordinator
+        from core.execution import SqliteApprovalCoordinator
         runtime.approvals = SqliteApprovalCoordinator()
         from tools import get_registry
         wire_ports(

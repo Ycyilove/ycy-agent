@@ -138,7 +138,7 @@ Engine 判定危险操作 → ExecutionGateway 策略评估 → ApprovalRequired
 ## 工作区路径安全
 
 写操作（write/edit/create/delete/...）在 plan 模式下检查路径是否在 workspace 根下，
-越界则触发审批。`DefaultPolicyEvaluator`（`core/tools/execution/policy.py`）统一处理危险等级策略。
+越界则触发审批。`DefaultPolicyEvaluator`（`core/execution/policy.py`）统一处理危险等级策略。
 
 ---
 

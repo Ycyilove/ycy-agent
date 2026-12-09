@@ -63,7 +63,8 @@
 | `core/task/service.py` | 任务服务（SSE 流、审批、持久化、恢复） | `AgentTaskService.stream_task()` |
 | `core/llm/provider.py` | 唯一文本 LLM（硅基流动）+ 多模态独立通道 | `LLMProvider.generate()` |
 | `core/memory/` | 会话持久化 + Mem0 结构化记忆 | |
-| `core/tools/execution/` | 执行网关 / 策略 / 审批 / 调用器 | `ExecutionGateway.execute()` |
+| `core/execution/` | 执行编排层：网关 / 策略 / 审批 / 调用器（只依赖 contracts） | `ExecutionGateway.execute()` |
+| `core/tools/` | 仅兼容 shim，re-export 到 execution；新代码勿用 | |
 | `core/ports.py` | 跨层 Protocol 接口定义 | |
 | `core/runtime.py` | 运行时容器（持有已装配的 ports 实例） | `get_runtime()` |
 | `tools/registry.py` | 工具注册表 + `to_openai_tools` | `get_registry()` |
@@ -81,10 +82,12 @@
 > 注：早期文档中的 `tools/orchestration/`（两阶段决策）、`tools/agent.py`、
 > `ModelScopeLLM` / `local_model.py`（本地模型）均已被上述架构取代或删除，不再存在。
 >
-> 目录重组（2026-12-09）：原 `tools/core/` 按职责拆分——format/guidance 迁入
-> `tools/result/`，trust 并入 `tools/security/`（统一安全域）；`tools/core/` 仅保留
-> shim 兼容旧 import。`rag/search/`（检索原语）与 `rag/service/`（服务编排）职责边界
-> 已在各自包 docstring 中明确。
+> 目录重组（2026-12-09）：
+> ① 原 `tools/core/` 按职责拆分——format/guidance 迁入 `tools/result/`，trust 并入
+> `tools/security/`（统一安全域）；`tools/core/` 仅保留 shim 兼容旧 import。
+> ② 执行层从 `core/tools/execution/` 提升为 `core/execution/`（core 域一等模块），
+> 消除与顶层 `tools/` 的命名空间冲突；`core/tools/` 保留 shim。
+> ③ `rag/search/`（检索原语）与 `rag/service/`（服务编排）职责边界已在包 docstring 明确。
 
 ---
 
