@@ -25,7 +25,7 @@ def register_dynamic_tool(
     registry,
     mcp_manager=None,
 ):
-    from tools.core.security.trust import assign_trust_level
+    from tools.security import assign_trust_level
     trust_level = assign_trust_level(name, origin, mcp_manager)
     logger.info(
         "[mcp_registry] register tool: %s (origin=%s, trust=L%d)",

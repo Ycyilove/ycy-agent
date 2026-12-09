@@ -49,12 +49,14 @@ def remember_preference(preference: str, session_id: str = "") -> Dict[str, Any]
         text = str(preference or "").strip()
         if not text:
             return {"success": False, "error": "偏好内容不能为空"}
-        # 从安全上下文自动取 session_id（模型不会传这个内部参数）
+        # 从当前 task 上下文自动取 session_id（模型不会传这个内部参数）。
+        # 旧实现引用不存在的 tools.security.gateway.get_security_context，
+        # 恒走 except 导致 sid 永远为空；改用 mem0 调试层的 contextvar 上下文。
         sid = session_id
         if not sid:
             try:
-                from tools.security.gateway import get_security_context
-                ctx = get_security_context()
+                from infra.debug_log.mem0 import current_task
+                ctx = current_task()
                 sid = ctx.session_id if ctx else ""
             except Exception:
                 sid = ""

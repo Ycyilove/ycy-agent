@@ -88,7 +88,7 @@ def _render(outcome: ToolOutcome, available_tools=None) -> ToolOutcome:
     if outcome.rendered is not None:
         return outcome
     try:
-        from tools.core.format import format_outcome
+        from tools.result import format_outcome
         text = format_outcome(outcome, available_tools=available_tools)
     except Exception:
         logger.exception("[gateway] render failed: %s", outcome.intent.name)

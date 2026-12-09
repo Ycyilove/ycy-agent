@@ -70,7 +70,9 @@
 | `tools/loader.py` | 内置工具 + MCP 工具加载与条件注册 | |
 | `tools/builtin/` | 内置工具实现（fs / net / data / docs / knowledge / ...） | |
 | `tools/discovery/` | 工具发现：语义 shortlist / 意图检索 / capability pipeline / MCP registry | |
-| `tools/security/` | 危险等级策略与授权 | |
+| `tools/result/` | 工具结果处理：format_outcome + 分层引导提取（extract_guidance） | `format_outcome()` |
+| `tools/security/` | 统一安全域：策略(policy) + 授权(grants) + 信任分级(trust) | `get_policy()` |
+| `tools/core/` | 仅兼容 shim，re-export 到 result/security；新代码勿用 | |
 | `mcp_client/` | MCP 客户端（stdio/sse/http）、worker、registry | `MCPClientManager` |
 | `rag/` | 文档解析 → 切分 → 向量化 → 检索 → 问答 | `LocalRAGService` |
 | `infra/` | 惰性加载、可观测性(Langfuse)、沙箱、embedding、debug_log | |
@@ -78,6 +80,11 @@
 
 > 注：早期文档中的 `tools/orchestration/`（两阶段决策）、`tools/agent.py`、
 > `ModelScopeLLM` / `local_model.py`（本地模型）均已被上述架构取代或删除，不再存在。
+>
+> 目录重组（2026-12-09）：原 `tools/core/` 按职责拆分——format/guidance 迁入
+> `tools/result/`，trust 并入 `tools/security/`（统一安全域）；`tools/core/` 仅保留
+> shim 兼容旧 import。`rag/search/`（检索原语）与 `rag/service/`（服务编排）职责边界
+> 已在各自包 docstring 中明确。
 
 ---
 

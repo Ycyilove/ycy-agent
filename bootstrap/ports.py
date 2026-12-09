@@ -28,7 +28,7 @@ class _ToolAdapter:
     def get_metadata(self, name):
         return self._registry_provider().get_metadata(name)
     def format_result(self, result):
-        from tools.core.format import format_outcome
+        from tools.result import format_outcome
         return format_outcome(result)
 @dataclass(frozen=True)
 class ConfigSnapshot:

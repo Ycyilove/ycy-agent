@@ -6,9 +6,8 @@
     - AnswerService:    rag_answer / stream_rag_answer / _build_context / _build_prompt
     - LifecycleService: delete_file / clear_all / get_stats
 
-B14-2 只建 ingest.py，B14-3 建 search.py / answer.py / lifecycle.py。
-现在 3 个协作类还不在，facade 的对应方法会 ImportError（延迟 import），
-但旧 rag/service.py 仍优先（Python 文件 > 目录），所以不影响。
+4 个协作类均已就位，facade 方法延迟 import 它们。
+下层检索原语在 rag/search/，本包只做服务编排。
 """
 from __future__ import annotations
 
