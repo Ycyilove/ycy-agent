@@ -2,8 +2,6 @@
 
 import os
 
-from core.llm.local_model import LocalModelConfig, ModelSource
-
 from dotenv import load_dotenv
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -44,27 +42,17 @@ def _require_env(name: str, allow_empty: bool = False) -> str:
     return value
 
 
-MODESCOPE_API_KEY = _require_env('MODESCOPE_API_KEY')
-MODESCOPE_BASE_URL = 'https://api-inference.modelscope.cn/v1'
+# ── 唯一对话 LLM API ─────────────────────────────────────────
+# 所有文本生成/工具调用统一走硅基流动 OpenAI 兼容接口。
 SILICONFLOW_API_KEY = _require_env('SILICONFLOW_API_KEY')
-SILICONFLOW_BASE_URL = 'https://api.siliconflow.cn/v1'
-
-# Bailian (Aliyun) OpenAI-compatible endpoint
-BAILIAN_API_KEY = os.getenv('BAILIAN_API_KEY', '').strip()
-BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-YUNDU_API_KEY = _require_env('YUNDU_API_KEY')
-YUNDU_BASE_URL = 'https://yundu.lol/v1'
-DEFAULT_MODEL = os.getenv('DEFAULT_MODEL', 'gpt-5.6-luna')
-MODEL_SOURCE = ModelSource.ONLINE
-
-LOCAL_MODEL_CONFIG = LocalModelConfig(
-    model_name='deepseek-ai/DeepSeek-V4.1-Flash',
-    model_path=os.getenv('LOCAL_MODEL_PATH'),
-    device=os.getenv('DEVICE', 'cpu'),
-    max_tokens=2048,
-    temperature=0.7,
-    use_modelscope=True,
+SILICONFLOW_BASE_URL = os.getenv(
+    'SILICONFLOW_BASE_URL', 'https://api.siliconflow.cn/v1',
 )
+DEFAULT_MODEL = os.getenv('DEFAULT_MODEL', 'Qwen/Qwen3-8B')
+
+# 多模态图片/PDF 分析可选依赖（不参与文本 LLM 路由）
+MODESCOPE_API_KEY = os.getenv('MODESCOPE_API_KEY', '').strip()
+MODESCOPE_BASE_URL = 'https://api-inference.modelscope.cn/v1'
 
 # ─────────────────────────────────────────────────────────────
 # 三方向重构开关（默认全部关闭，需要时在 .env 里逐个打开）

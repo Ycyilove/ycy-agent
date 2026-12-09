@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, List, Optional, Tuple
 
 from .message import ChatMessage
+from .ledger import WorkingLedger
 
 
 class TaskStatus(str, Enum):
@@ -50,10 +51,13 @@ class RunContext:
     pending: Optional[PendingTool] = None
     failures: List[FailureRecord] = field(default_factory=list)
     turn_id: str = "1"
-    _last_outcome: Any = field(default=None, repr=False, compare=False)
+    ledger: WorkingLedger = field(default_factory=WorkingLedger)
+    # 最近一次工具执行结果（显式字段，供 verifier / 完成度审计读取）
+    last_outcome: Any = field(default=None, repr=False, compare=False)
 
     def snapshot(self) -> dict:
         return {
+            "_snapshot_version": 3,
             "task_id": self.task_id,
             "session_id": self.session_id,
             "mode": self.mode,
@@ -86,6 +90,7 @@ class RunContext:
                 {"step_index": f.step_index, "tool_name": f.tool_name, "error": f.error}
                 for f in self.failures
             ],
+            "ledger": self.ledger.to_dict(),
         }
 
     @classmethod
@@ -133,4 +138,5 @@ class RunContext:
             pending=pending,
             failures=[FailureRecord(**f) for f in data.get("failures", [])],
             turn_id=data.get("turn_id", "1"),
+            ledger=WorkingLedger.from_dict(data.get("ledger")),
         )

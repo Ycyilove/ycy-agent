@@ -127,14 +127,14 @@ class ConfigPort(Protocol):
     """
 
     DEFAULT_MODEL: str
-    LOCAL_MODEL_CONFIG: Any
-    MODESCOPE_API_KEY: str
-    MODESCOPE_BASE_URL: str
     SILICONFLOW_API_KEY: str
     SILICONFLOW_BASE_URL: str
-    YUNDU_API_KEY: str
-    YUNDU_BASE_URL: str
-    MODEL_SOURCE: Any
+    LLM_TEMPERATURE: float
+    LLM_MAX_TOKENS: int
+    LLM_CONTEXT_WINDOW: int
+    # 仅多模态分析可选使用，不参与文本 LLM 路由
+    MODESCOPE_API_KEY: str
+    MODESCOPE_BASE_URL: str
     RAG_EMBEDDING_MODEL: str
     LANGFUSE_ENABLED: bool
     LANGFUSE_PUBLIC_KEY: str

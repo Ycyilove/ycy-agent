@@ -137,6 +137,33 @@ class TaskEngine:
         async for evt in self.run(ctx, is_resume=True):
             yield evt
 
+    def _update_ledger(self, ctx: RunContext, intent, outcome) -> None:
+        """把工具执行结果写入结构化工作记忆（异常安全，绝不打断主流程）。"""
+        try:
+            ledger = ctx.ledger
+            if not ledger.goal:
+                ledger.goal = next(
+                    (m.content for m in ctx.messages
+                     if getattr(m, "role", "") == "user" and m.content
+                     and not m.content.startswith("[Harness]")),
+                    "",
+                )[:300]
+            ledger.record_attempt(intent.name, outcome.success, outcome.error or "")
+            if outcome.success:
+                arts = getattr(outcome, "artifacts", ()) or ()
+                if arts:
+                    for art in arts[:5]:
+                        ledger.add_artifact(f"{intent.name}: {getattr(art, 'path', '') or str(art)[:120]}")
+                else:
+                    # 读类工具：把渲染摘要作为产物记一句，溢出时仍知道查到了什么
+                    rendered = (outcome.rendered or "").strip()
+                    if rendered:
+                        ledger.add_artifact(f"{intent.name}: {rendered[:120]}")
+            else:
+                ledger.add_gap(f"{intent.name} 失败：{(outcome.error or '')[:120]}")
+        except Exception:
+            logger.exception("[engine] update ledger failed")
+
     # ────────── 私有步骤 ──────────
 
     async def _emit_user_step(self, ctx: RunContext) -> AsyncIterator[object]:
@@ -170,12 +197,26 @@ class TaskEngine:
             return {"kind": "error", "stop_reason": "llm_failed", "message": str(exc)}
 
     async def _handle_answer(self, ctx: RunContext, decision: dict) -> AsyncIterator[object]:
-        last_outcome = getattr(ctx, "_last_outcome", None)
-        passed, reason = self._verifier.check(ctx, last_outcome)
-        if not passed:
-            ctx.messages.append(ChatMessage(role="user", content=f"[Harness] {reason}"))
-            return
+        last_outcome = getattr(ctx, "last_outcome", None)
         content = decision.get("content") or ""
+        checker = self._verifier
+        if hasattr(checker, "check_async"):
+            passed, reason = await checker.check_async(ctx, last_outcome, answer=content)
+        else:
+            passed, reason = checker.check(ctx, last_outcome)
+        try:
+            ctx.ledger.set_verification(passed, reason)
+        except Exception:
+            pass
+        if not passed:
+            self._audit_rejects = getattr(self, "_audit_rejects", 0) + 1
+            hint = reason
+            # 反复拒绝时追加换工具提示，避免死循环
+            if self._audit_rejects >= 2:
+                hint += "；请换一种工具或方法，或如实说明无法完成。"
+            ctx.messages.append(ChatMessage(role="user", content=f"[Harness] {hint}"))
+            return
+        self._audit_rejects = 0
         if content:
             ans_step = _make_step(
                 f"{ctx.task_id}:{ctx.step_index}:answer",
@@ -230,7 +271,8 @@ class TaskEngine:
                 yield DoneEvent(task_status=TaskStatus.WAITING.value, stop_reason="approval_required")
                 return
 
-            ctx._last_outcome = outcome
+            ctx.last_outcome = outcome
+            self._update_ledger(ctx, intent, outcome)
             done_status = "done" if outcome.success else "failed"
             log_text = outcome.rendered if outcome.rendered is not None else ""
             done_step = _make_step(

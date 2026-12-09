@@ -9,6 +9,7 @@ from .event import (
     ApprovalRequiredEvent, AnswerEvent, DoneEvent, ErrorEvent,
 )
 from .run import RunContext, Budget, PendingTool, FailureRecord, TaskStatus
+from .ledger import WorkingLedger
 
 __all__ = [
     "ToolIntent", "ToolOutcome", "ToolStatus",
@@ -19,4 +20,5 @@ __all__ = [
     "ThinkingEvent", "ToolStartEvent", "ToolResultEvent",
     "ApprovalRequiredEvent", "AnswerEvent", "DoneEvent", "ErrorEvent",
     "RunContext", "Budget", "PendingTool", "FailureRecord", "TaskStatus",
+    "WorkingLedger",
 ]

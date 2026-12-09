@@ -287,3 +287,52 @@ Orchestrator 判断 → yield approval_required
 > 顶层 `resources=[]`（在白名单）被保留，answer LLM 只看到 `{"resources": []}`，
 > 误判"知识库没有相关内容"。新增专用格式化 + 回归测试
 > `tests/test_context_and_tools.py::TestKnowledgeContextFormat`。
+
+---
+
+## 2026-12-09 新架构落地（engine/decider 主链路）
+
+> ⚠️ 上文描述的是**旧 `tools/orchestration/` 两阶段架构**，已被 `core/task/` 新架构取代。
+> 以下说明当前真实链路与本期落地的四项能力。以代码为准。
+
+### 真实主链路
+```
+AgentTaskService._stream_task_via_engine → TaskEngine.run
+  → Decider.next（单次 LLM，function calling 同时输出 tool + params）
+  → Executor → ExecutionGateway.execute（策略/审批/落盘卸载）
+  → LLMCompletionVerifier.check_async（完成度审计，ArtifactVerifier 兜底）
+  → AnswerEvent（decider 的 answer content）
+```
+`core/task/answer/` 下的 `answer_stream` 目前是**遗留待接回代码**（未接入主链路），
+保留其 RAG/多模态/兜底逻辑供后续接回，不要误删。
+
+### 1. 工具召回接入（原"半失效"根因）
+- 旧 `backend/deps.py::get_tool_shortlister()` 返回 `None`，Decider 全量传工具；
+  `ShortlistStrategy` 悬空未用。
+- 修复：新增 `select_tool_names(goal, registry, failures, mode, always_keep, strategy)`，
+  deps 的 `_tools_schema` 从最后一条真实 user 消息取 goal（跳过 `[Harness]`），
+  召回失败/无结果自动回退全量。
+- 动态 top_k `max(8, 2*failed+3)`；失败工具降权 0.5；ask 模式非 safe 工具降权 0.3；
+  `read_tool_result` 强制保留。测试：`tests/test_tool_recall.py`。
+
+### 2. 上下文治理 Phase 1（WorkingLedger）
+- `core/contracts/ledger.py::WorkingLedger`：约束/产物/尝试/缺口/校验结构化工作记忆，
+  随 `RunContext.snapshot()`（v3）持久化，向后兼容旧快照。
+- `core/task/context_governor.py`（从 tools/orchestration 迁入）：分区 token 预算 + 反馈固定位。
+- `Decider.next` 捕获 `ContextLengthExceeded` → 用 ledger + 最近 8 步重建 prompt 重试一次，
+  不再整段丢弃 history。engine 在每次工具执行后更新 ledger。
+- 测试：`tests/test_context_governor_ledger.py`。
+
+### 3. 完成度判定 LLM 化
+- `core/task/verifier.py::LLMCompletionVerifier`：LLM 主判定（语义层"目标是否真完成"，
+  解决跨语言泛化）+ `ArtifactVerifier` 确定性兜底（文件不存在/越界硬事实优先拒绝）。
+- LLM 不可用/输出无法解析 → 回退确定性判定；正则仅用于从 LLM 输出提取 JSON（解析兜底）。
+- engine `_handle_answer` 走 `check_async`；连续拒绝 ≥2 次追加"换工具/如实说明"提示防死循环。
+- 测试：`tests/test_llm_verifier.py`。
+
+### 4. 回答层工具化补读
+- 根因：`build_handle_summary` 落盘/摘要逻辑在新架构中从未被调用，大结果被截断丢失。
+- 修复：`ExecutionGateway.execute` 成功路径调用 `_offload_if_large`——超 4000 tokens 的结果
+  落盘，rendered 换成 `result_id` + `handle_path` + `read_tool_result` 分页补读指引。
+- LLM 在后续 decide 步骤可按需补读完整内容，根治"压缩丢内容 / 截断后误判无数据"。
+- 测试：`tests/test_answer_tool_offload.py`。

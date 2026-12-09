@@ -52,10 +52,12 @@ class MCPWorker:
                 return
             try:
                 method = getattr(self.manager, op)
-                result = await asyncio.wait_for(
-                    method(*args, **kwargs),
-                    timeout=30.0,
-                )
+                # 不能在这里用 asyncio.wait_for 取消：manager 的
+                # connect/discover/close 内部持有 anyio task group，
+                # 外部取消会让 cancel scope 在错误 task 退出。
+                # 各操作已有自己的超时（ClientSession read_timeout /
+                # wait_for(call_timeout) / disconnect 5s）。
+                result = await method(*args, **kwargs)
                 if not future.done():
                     future.set_result(result)
             except Exception as e:

@@ -63,6 +63,67 @@ class Decider:
         raise last_exc
 
 
+    @staticmethod
+    def _overflow_budget() -> int:
+        """溢出重建后的 prompt token 预算。"""
+        try:
+            from core import ports
+            cfg = ports.get_config()
+            return max(1200, int(getattr(cfg, "LLM_PROMPT_BUDGET_TOKENS", 8000) or 8000))
+        except Exception:
+            return 8000
+
+    def _rebuild_prompt_on_overflow(self, ctx: RunContext) -> list:
+        """上下文溢出时，用结构化工作记忆 + 最近若干步重建 prompt。
+
+        保留优先级：system → 工作记忆固定位 → 最近 N 条原文 → 当前诉求。
+        不再把整段 history 替换成"已省略"（那会丢失失败原因/产物/缺口）。
+        """
+        from core.task.context_governor import ContextGovernor, Section
+        from infra.token_budget import estimate_tokens
+
+        budget = self._overflow_budget()
+        gov = ContextGovernor(context_window=budget + 4096, reserve_output=4096)
+
+        sections: list = []
+        # system 消息固定保留（pinned）
+        for m in ctx.messages:
+            if getattr(m, "role", "") == "system":
+                sections.append(Section(name=f"sys_{len(sections)}", text=m.content or "", priority=0))
+
+        # 工作记忆固定位（pinned）：失败/产物/缺口/校验永不丢
+        try:
+            pins = ctx.ledger.render(max_tokens=700)
+            if pins:
+                sections.append(Section(name="ledger", text=pins, priority=0))
+        except Exception:
+            logger.exception("[decider] ledger.render failed on overflow")
+
+        # 最近 N 条原文（普通分区，按预算裁剪，保留尾部）
+        recent = [m for m in ctx.messages if getattr(m, "role", "") != "system"][-8:]
+        recent_text = "\n".join(
+            f"[{getattr(m, 'role', '')}] {(m.content or '')[:800]}" for m in recent
+        )
+        sections.append(Section(name="recent", text=recent_text, priority=1, keep_tail=True))
+
+        fitted = gov.fit(sections, budget=budget, level=1)
+        rebuilt: list = []
+        for m in ctx.messages:
+            if getattr(m, "role", "") == "system":
+                rebuilt.append(m.to_openai())
+        # 把固定位 + 最近原文合成一条 user 消息塞给 LLM
+        combined = "\n\n".join(
+            v for k, v in fitted.sections.items()
+            if v and (k == "ledger" or k == "recent")
+        )
+        if combined:
+            rebuilt.append({"role": "user", "content": combined})
+        logger.warning(
+            "[decider] rebuilt prompt on context overflow: %d→%d tokens, level=%s",
+            fitted.tokens_before, fitted.tokens_after, fitted.level,
+        )
+        return rebuilt or [m.to_openai() for m in ctx.messages[-1:]]
+
     async def next(self, ctx: RunContext) -> dict:
         tools_schema = self._tools_schema(ctx)
         prompt_msgs = [m.to_openai() for m in ctx.messages]
@@ -70,18 +131,37 @@ class Decider:
         try:
             resp = await self._generate_with_retry(prompt_msgs, tools_schema)
         except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            logger.exception("[decider] llm failed (elapsed=%.1fms)", elapsed_ms)
-            try:
-                dump_llm_call(
-                    kind="decide",
-                    prompt=str(prompt_msgs),
-                    error=str(exc),
-                    duration_ms=elapsed_ms,
-                )
-            except Exception:
-                logger.exception("[decider] dump_llm_call failed")
-            raise
+            # ── 溢出恢复：用台账重建 prompt 后重试一次 ──
+            from core.ports import ContextLengthExceeded
+            if isinstance(exc, ContextLengthExceeded):
+                logger.warning("[decider] context exceeded; rebuild via ledger and retry once")
+                rebuilt = prompt_msgs
+                try:
+                    rebuilt = self._rebuild_prompt_on_overflow(ctx)
+                    resp = await self._generate_with_retry(rebuilt, tools_schema)
+                    prompt_msgs = rebuilt  # 后续日志/dump 用重建后的
+                except Exception as exc2:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    logger.exception("[decider] rebuilt retry still failed (%.1fms)", elapsed_ms)
+                    try:
+                        dump_llm_call(kind="decide", prompt=str(rebuilt), error=str(exc2),
+                                      duration_ms=elapsed_ms)
+                    except Exception:
+                        pass
+                    raise exc2
+            else:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                logger.exception("[decider] llm failed (elapsed=%.1fms)", elapsed_ms)
+                try:
+                    dump_llm_call(
+                        kind="decide",
+                        prompt=str(prompt_msgs),
+                        error=str(exc),
+                        duration_ms=elapsed_ms,
+                    )
+                except Exception:
+                    logger.exception("[decider] dump_llm_call failed")
+                raise
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
         usage = resp.get("usage") if isinstance(resp, dict) else None

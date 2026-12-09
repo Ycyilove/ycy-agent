@@ -22,6 +22,68 @@ class ToolInvoker(Protocol):
     async def invoke(self, intent: ToolIntent, ctx: "RunContext") -> ToolOutcome: ...
 
 
+def _offload_if_large(
+    outcome: ToolOutcome,
+    ctx: "RunContext",
+    *,
+    max_inline_tokens: int = 4000,
+) -> ToolOutcome:
+    """回答层工具化补读：大结果落盘 + 返回 result_id/handle 摘要。
+
+    成功结果若超过 token 预算，完整 payload 卸载到磁盘，rendered 替换为
+    "句柄 + 摘要 + 补读指引"，让 LLM 在后续步骤可用 read_tool_result 按需
+    分页补读，根治"压缩丢内容 / 截断后 LLM 误判无数据"。
+    """
+    if not outcome.success or outcome.result is None:
+        return outcome
+    try:
+        from core.task.tool_result_store import build_handle_summary
+        summary = build_handle_summary(
+            ctx.task_id, ctx.step_index, outcome.intent.name, outcome.result,
+            max_inline_tokens=max_inline_tokens,
+        )
+    except Exception:
+        logger.exception("[gateway] offload check failed")
+        return outcome
+    if summary.get("inline"):
+        return outcome
+
+    result_id = summary.get("result_id") or ""
+    handle_path = summary.get("handle_path") or ""
+    payload = summary.get("summary")
+    lines = [
+        f"📦 工具 [{outcome.intent.name}] 结果过大，已卸载到磁盘（完整内容未丢失）。",
+        f"- result_id: {result_id}",
+        f"- handle_path: {handle_path}",
+    ]
+    if payload:
+        try:
+            import json as _json
+            lines.append("- 内容摘要：\n" + _json.dumps(payload, ensure_ascii=False)[:1200])
+        except Exception:
+            lines.append(f"- 内容摘要：{str(payload)[:800]}")
+    lines.append(
+        "**如需完整内容，调用 `read_tool_result(result_id=...)` 分页读取**"
+        "（search_knowledge 可按 filename / chunk_index 分页）。"
+        "不要因为这里只有摘要就认为工具失败或无数据。"
+    )
+    rendered = "\n".join(lines)
+    logger.info(
+        "[gateway] offloaded large result: tool=%s task=%s result_id=%s",
+        outcome.intent.name, ctx.task_id, result_id,
+    )
+    return ToolOutcome(
+        intent=outcome.intent,
+        status=outcome.status,
+        result=outcome.result,
+        error=outcome.error,
+        execution_time=outcome.execution_time,
+        artifacts=outcome.artifacts,
+        approval_id=outcome.approval_id,
+        rendered=rendered,
+    )
+
+
 def _render(outcome: ToolOutcome, available_tools=None) -> ToolOutcome:
     if outcome.rendered is not None:
         return outcome
@@ -152,4 +214,7 @@ class ExecutionGateway:
                 approval_id=outcome.approval_id,
                 rendered=outcome.rendered,
             )
+        # 大结果卸载：让 LLM 可用 read_tool_result 补读完整内容
+        if ctx is not None:
+            outcome = _offload_if_large(outcome, ctx)
         return _render(outcome, self._available_tool_names())

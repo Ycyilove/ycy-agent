@@ -152,3 +152,4 @@
 | B12 | 审批后 OrchestratorState 恢复不完整 | B12 |
 | B15 | 前端 reducer action 命名统一 | B15 |
 | 2026-12-09 | delete_file 已注册（README 过期）+ ToolShortlister capability_tags 正确 + /api/tools 返回完整元数据 + CSS fade-in 重复清理 + StatusDot 空文件实现 | docs 体系建立 + 5 项修复 |
+| 2026-12-09 | 新架构四项落地：工具召回接入（ShortlistStrategy→Decider，动态 top_k/失败降权/回退全量）；上下文治理 Phase 1（WorkingLedger+溢出台账重建重试）；完成度判定 LLM 化（LLMCompletionVerifier+确定性兜底）；回答层补读（大结果落盘+result_id+read_tool_result 指引） | 本轮 4 项 + 4 个测试文件 |

@@ -9,6 +9,7 @@ env/
 .venv/
 .env
 .env.*
+!.env.example
 pip-wheel-metadata/
 *.egg-info/
 .eggs/
@@ -47,6 +48,7 @@ logs/**/*.log
 # ===== 运行时数据 / 数据库 =====
 data/.trash/
 data/mem0_qdrant/
+data/tool_results/
 *.db
 *.sqlite
 *.sqlite3

@@ -1,8 +1,11 @@
-"""CompletionVerifier: pluggable artifact check."""
+"""CompletionVerifier: pluggable artifact check + LLM 审计。"""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
+import re
 from typing import Optional
 
 from core.contracts import RunContext, ToolOutcome
@@ -83,3 +86,109 @@ class ArtifactVerifier:
                 )
 
         return True, ""
+
+
+_AUDIT_PROMPT = """你是任务完成度审计员。判断 Agent 是否真正完成了用户的目标。
+
+【用户目标】
+{goal}
+
+【Agent 的最终回答】
+{answer}
+
+【已执行的关键事实（工作记忆）】
+{ledger}
+
+判据：
+1. 回答是否实质性回应了目标，而不是空话/拒绝/声称完成但无证据；
+2. 若目标是"生成/写入文件"，必须有对应产物证据；
+3. 若目标是"查询/解释"，回答需给出实际内容。
+
+只输出 JSON：{{"passed": true/false, "reason": "一句话理由"}}
+不要输出其他文字。"""
+
+
+def _extract_json(text: str) -> Optional[dict]:
+    """从 LLM 输出里提取 JSON（兼容 ```json 包裹 / 前后废话）。"""
+    if not text:
+        return None
+    m = re.search(r"\{[^{}]*\}", text, flags=re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    try:
+        obj = json.loads(text.strip())
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+class LLMCompletionVerifier:
+    """LLM 主判定 + 确定性兜底。
+
+    - 主判定交 LLM 审计（语义层"目标是否真完成"，解决跨语言/泛化）；
+    - ArtifactVerifier 等确定性检查作为兜底（硬事实：文件不存在/越界优先拒绝）；
+    - LLM 不可用/输出无法解析 → 回退到 deterministic 判定；
+    - 正则仅用于从 LLM 输出里提取 JSON（解析兜底），不参与语义判定。
+    """
+
+    def __init__(self, llm_provider=None, deterministic=None, *, enabled=True):
+        self._llm_provider = llm_provider
+        self._deterministic = deterministic or ArtifactVerifier()
+        self._enabled = bool(enabled) and callable(llm_provider)
+
+    def check(self, ctx: RunContext, last: Optional[ToolOutcome]) -> tuple:
+        """同步接口：仅走确定性兜底（保持旧调用兼容）。"""
+        return self._deterministic.check(ctx, last)
+
+    async def check_async(
+        self,
+        ctx: RunContext,
+        last: Optional[ToolOutcome],
+        answer: str = "",
+    ) -> tuple:
+        """异步主判定：先跑确定性兜底，再交 LLM 审计。"""
+        det_ok, det_reason = self._deterministic.check(ctx, last)
+        # 硬事实失败（如产物文件不存在/越界）→ 直接拒绝，不劳 LLM
+        if not det_ok:
+            return False, det_reason
+        if not self._enabled or not (answer or "").strip():
+            return det_ok, det_reason
+
+        goal = next(
+            (m.content for m in ctx.messages
+             if getattr(m, "role", "") == "user" and m.content
+             and not m.content.startswith("[Harness]")),
+            "",
+        )
+        try:
+            ledger_text = ctx.ledger.render(max_tokens=600) if getattr(ctx, "ledger", None) else ""
+        except Exception:
+            ledger_text = ""
+        prompt = _AUDIT_PROMPT.format(
+            goal=(goal or "")[:500],
+            answer=(answer or "")[:2000],
+            ledger=ledger_text or "(无)",
+        )
+        try:
+            llm = self._llm_provider() if callable(self._llm_provider) else self._llm_provider
+            resp = await asyncio.to_thread(
+                llm.generate, [{"role": "user", "content": prompt}],
+            )
+            msg = resp.get("message", {}) if isinstance(resp, dict) else {}
+            raw = msg.get("content") or ""
+            obj = _extract_json(raw)
+            if obj is None:
+                logger.warning("[verifier] LLM audit output unparsable: %r", raw[:200])
+                return det_ok, det_reason
+            passed = bool(obj.get("passed", True))
+            reason = str(obj.get("reason", ""))[:200]
+            logger.info("[verifier] LLM audit passed=%s reason=%s", passed, reason)
+            return passed, reason
+        except Exception:
+            logger.exception("[verifier] LLM audit failed; fallback to deterministic")
+            return det_ok, det_reason

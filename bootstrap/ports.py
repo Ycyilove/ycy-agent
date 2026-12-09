@@ -33,16 +33,14 @@ class _ToolAdapter:
 @dataclass(frozen=True)
 class ConfigSnapshot:
     DEFAULT_MODEL: str
-    LOCAL_MODEL_CONFIG: Any
-    MODESCOPE_API_KEY: str
-    MODESCOPE_BASE_URL: str
     SILICONFLOW_API_KEY: str
     SILICONFLOW_BASE_URL: str
-    BAILIAN_API_KEY: str
-    BAILIAN_BASE_URL: str
-    YUNDU_API_KEY: str
-    YUNDU_BASE_URL: str
-    MODEL_SOURCE: Any
+    LLM_TEMPERATURE: float
+    LLM_MAX_TOKENS: int
+    LLM_CONTEXT_WINDOW: int
+    # 仅多模态分析可选使用
+    MODESCOPE_API_KEY: str
+    MODESCOPE_BASE_URL: str
     RAG_EMBEDDING_MODEL: str
     LANGFUSE_ENABLED: bool
     LANGFUSE_PUBLIC_KEY: str
@@ -56,16 +54,13 @@ class ConfigSnapshot:
         from backend import config as c
         return cls(
             DEFAULT_MODEL=c.DEFAULT_MODEL,
-            LOCAL_MODEL_CONFIG=c.LOCAL_MODEL_CONFIG,
-            MODESCOPE_API_KEY=c.MODESCOPE_API_KEY,
-            MODESCOPE_BASE_URL=c.MODESCOPE_BASE_URL,
             SILICONFLOW_API_KEY=c.SILICONFLOW_API_KEY,
             SILICONFLOW_BASE_URL=c.SILICONFLOW_BASE_URL,
-            BAILIAN_API_KEY=getattr(c, "BAILIAN_API_KEY", ""),
-            BAILIAN_BASE_URL=getattr(c, "BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-            YUNDU_API_KEY=getattr(c, "YUNDU_API_KEY", ""),
-            YUNDU_BASE_URL=getattr(c, "YUNDU_BASE_URL", ""),
-            MODEL_SOURCE=c.MODEL_SOURCE,
+            LLM_TEMPERATURE=getattr(c, "LLM_TEMPERATURE", 0.7),
+            LLM_MAX_TOKENS=getattr(c, "LLM_MAX_TOKENS", 4096),
+            LLM_CONTEXT_WINDOW=getattr(c, "LLM_CONTEXT_WINDOW", 32768),
+            MODESCOPE_API_KEY=c.MODESCOPE_API_KEY,
+            MODESCOPE_BASE_URL=c.MODESCOPE_BASE_URL,
             RAG_EMBEDDING_MODEL=c.RAG_EMBEDDING_MODEL,
             LANGFUSE_ENABLED=c.LANGFUSE_ENABLED,
             LANGFUSE_PUBLIC_KEY=c.LANGFUSE_PUBLIC_KEY,

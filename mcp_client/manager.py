@@ -7,7 +7,10 @@ import logging
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional
+
+import anyio
 
 from .config import MCPServerConfig
 
@@ -250,8 +253,16 @@ class MCPClientManager:
                     )
 
             logger.info("[dsh][mcp] entering ClientSession: %s", config.name)
+            # 超时交给 MCP SDK 自己的 read_timeout_seconds（anyio.fail_after），
+            # 不在外层再用 anyio cancel scope 包住整个连接过程。
             session = await stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
+                ClientSession(
+                    read_stream,
+                    write_stream,
+                    read_timeout_seconds=timedelta(
+                        seconds=config.connect_timeout,
+                    ),
+                )
             )
             logger.info(
                 "[dsh][mcp] calling session.initialize(): %s", config.name,
@@ -262,59 +273,40 @@ class MCPClientManager:
             )
             return MCPConnection(stack=stack, session=session)
 
-        except asyncio.CancelledError as error:
-            logger.warning(
-                "[dsh][mcp] _connect_once cancelled: %s (%s)",
-                config.name, error,
-            )
-            # 不 aclose：cancel scope 可能跨 task，aclose 会抛
-            # "Attempted to exit cancel scope in a different task"。
-            # 资源由 disconnect 统一处理。
-            raise RuntimeError(
-                f"MCP 连接被内部取消（通常是连接失败）：{error}"
-            ) from error
-
         except BaseException:
+            # 必须在“进入 cancel scope 的同一个 task”里退出它。
+            # 用 shield 防止外部取消打断清理，避免遗留 async generator
+            # 被其他 task 回收时抛出
+            # "Attempted to exit cancel scope in a different task"。
             try:
-                await stack.aclose()
-            except BaseException:
-                pass
+                with anyio.CancelScope(shield=True):
+                    await stack.aclose()
+            except BaseException as cleanup_error:
+                logger.debug(
+                    "[dsh][mcp] _connect_once cleanup ignored: %s",
+                    cleanup_error,
+                )
             raise
 
     async def connect(self, server_name: str) -> None:
         config = self.configs[server_name]
         last_error: Optional[BaseException] = None
 
-        # 每次尝试的硬超时。比 config.connect_timeout 宽松 10 秒，
-        # 防止 mcp SDK 内部某些步骤（DNS/TLS/task group）不受 AsyncClient timeout 约束。
-        per_attempt_timeout = max(config.connect_timeout + 10, 25.0)
-
-        import anyio
-
+        # 关键：不要在 _connect_once 外面套 anyio.move_on_after / asyncio.wait_for。
+        # stdio/sse 客户端用 anyio task group，外层取消会让 cancel scope
+        # 在错误 task 退出，产生 "Attempted to exit a cancel scope ..."。
+        # 超时已下沉到 ClientSession(read_timeout_seconds=connect_timeout)。
         for attempt in range(config.retries + 1):
             try:
-                with anyio.move_on_after(per_attempt_timeout) as scope:
-                    connection = await self._connect_once(config)
-                if scope.cancel_called:
-                    last_error = RuntimeError(
-                        f"MCP 连接整体超时 ({per_attempt_timeout}s) "
-                        f"于第 {attempt + 1} 次尝试"
-                    )
-                    logger.warning(
-                        "[dsh][mcp] connect %s attempt %d/%d hard timeout after %.1fs",
-                        server_name, attempt + 1, config.retries + 1,
-                        per_attempt_timeout,
-                    )
-                    if attempt < config.retries:
-                        await asyncio.sleep(2 ** attempt)
-                    continue
+                connection = await self._connect_once(config)
                 self.connections[server_name] = connection
                 self.statuses[server_name].update(
                     {"status": "connected", "error": None}
                 )
                 return
 
-            except (OSError, TimeoutError, ConnectionError, RuntimeError) as error:
+            except Exception as error:
+                # CancelledError 继承 BaseException，不会被这里吞掉
                 last_error = error
                 logger.warning(
                     "[dsh][mcp] connect %s attempt %d/%d failed: %s: %s",
@@ -756,50 +748,11 @@ class MCPClientManager:
     async def disconnect(self, server_name: str) -> None:
         connection = self.connections.pop(server_name, None)
         if connection is not None:
-            # 已知 mcp SDK 的 streamable_http_client 在 aclose 时可能抛
-            # "Attempted to exit a cancel scope that isn't the current
-            # tasks's current cancel scope"（anyio task group 归属 bug）。
-            # 这里做结构化降级：
-            #   - 5s 硬超时，防止 aclose hang 住 worker task
-            #   - RuntimeError / BaseExceptionGroup 一律吞掉，只记日志
-            #   - 连接已从 self.connections 移除，后续 call_tool 会
-            #     因为 "MCP 服务未连接" 而快速失败，不会用死连接
+            # stdio/sse 的 anyio task group 必须在“创建它的 task”里退出。
+            # 这里不做 gather / wait_for / 外部 kill，直接同步关闭；
+            # 连接已从注册表移除，后续调用会快速失败。
             try:
-                # ── Windows 强杀底层子进程（cmd/node） ──
-                try:
-                    import psutil
-                    config = self.configs.get(server_name)
-                    if config and config.command:
-                        cmd_name = config.command.lower()
-                        if cmd_name.endswith(".exe"):
-                            cmd_name = cmd_name[:-4]
-                        args_str = " ".join(config.args or []).lower()
-
-                        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-                            try:
-                                cmdline = " ".join(proc.info['cmdline'] or []).lower()
-                                # 匹配条件：命令行包含 server 特征，且不是 python 自身
-                                if 'python' in (proc.info['name'] or '').lower():
-                                    continue
-                                if cmd_name in cmdline or (args_str and args_str in cmdline):
-                                    logger.info("[dsh][mcp] killing child %s (pid=%s) for %s", proc.info['name'], proc.pid, server_name)
-                                    proc.kill()
-                            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                                pass
-                except ImportError:
-                    pass
-                except Exception:
-                    logger.exception("[dsh][mcp] kill process tree failed")
-
-                await asyncio.wait_for(
-                    connection.stack.aclose(), timeout=5.0,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[dsh][mcp] disconnect %s: aclose timed out (5s), "
-                    "mark as closed (zombie task may remain)",
-                    server_name,
-                )
+                await connection.stack.aclose()
             except RuntimeError as error:
                 logger.warning(
                     "[dsh][mcp] disconnect %s: aclose skipped (%s: %s)",
@@ -818,20 +771,15 @@ class MCPClientManager:
         self.statuses.get(server_name, {}).update({"status": "disconnected"})
 
     async def close(self) -> None:
-        # 并发断开所有 server，每个 disconnect 10s 硬超时
-        if not self.connections:
-            return
-        async def _disconnect_one(name):
+        # 顺序关闭，不能用 gather 起新 task：那会让 cancel scope 在
+        # 另一个 task 退出，触发 "Attempted to exit cancel scope ..."。
+        for server_name in list(self.connections):
             try:
-                await asyncio.wait_for(self.disconnect(name), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[dsh][mcp] close: disconnect %s timed out (10s)", name,
+                await self.disconnect(server_name)
+            except Exception:
+                logger.exception(
+                    "[dsh][mcp] close: disconnect %s failed", server_name,
                 )
-        await asyncio.gather(
-            *(_disconnect_one(name) for name in list(self.connections)),
-            return_exceptions=True,
-        )
 
     def status(self) -> List[dict]:
         return list(self.statuses.values())

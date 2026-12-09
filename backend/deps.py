@@ -6,28 +6,13 @@ import os
 import threading
 from typing import Optional
 
-from backend.config import (
-    ALLOWED_CORS_ORIGINS,
-    DEFAULT_MODEL,
-    LOCAL_MODEL_CONFIG,
-    MODEL_SOURCE,
-    MODESCOPE_API_KEY,
-    MODESCOPE_BASE_URL,
-    SILICONFLOW_API_KEY,
-    SILICONFLOW_BASE_URL,
-)
 import tools.loader
 from mcp_client import MCPClientManager
 from mcp_client.worker import MCPWorker, MCPManagerProxy
 from core.task.service import AgentTaskService
 from core.memory.session import get_session_memory
-from core.llm.local_model import (
-    get_local_model_service,
-    download_model_from_modelscope,
-    ModelSource,
-)
 from core.llm.provider import (
-    ModelScopeLLM as LLMService,
+    LLMProvider as LLMService,
     MultimodalClient as MultimodalService,
 )
 from core.runtime import Runtime, get_runtime, set_runtime
@@ -43,9 +28,16 @@ _task_engine_lock = threading.Lock()
 
 
 def get_tool_shortlister():
-    # 重构后的编排层不再使用旧 ToolShortlister；
-    # 调优后的阈值已迁入 tools/discovery/semantics/index/strategies/shortlist.py。
-    return None
+    """返回单例 ShortlistStrategy（新 engine 主链路工具召回用）。
+
+    阈值调优（min_score=0.35 / STRONG_SCORE=0.55 / 动态 top_k / generic 保底）
+    全部在策略内部；此处不再暴露 min_score 参数，避免调用方用 0.10 之类的
+    噪声阈值覆盖掉调优值（这正是旧 ToolShortlister 半失效的根因）。
+    """
+    from tools.discovery.semantics.index.strategies.shortlist import (
+        get_shortlist_strategy,
+    )
+    return get_shortlist_strategy()
 
 
 def get_local_rag_service():
@@ -123,7 +115,7 @@ def get_task_engine():
         from core.task.decider import Decider
         from core.task.executor import Executor
         from core.task.recorder import StepRecorder
-        from core.task.verifier import ArtifactVerifier
+        from core.task.verifier import ArtifactVerifier, LLMCompletionVerifier
         from core.tools.execution import (
             ExecutionGateway, DefaultPolicyEvaluator,
             SqliteApprovalCoordinator, RegistryToolInvoker,
@@ -155,7 +147,40 @@ def get_task_engine():
 
         def _tools_schema(ctx):
             allowed = {"safe"} if ctx.mode == "ask" else {"safe", "medium", "high"}
-            return to_openai_tools(get_registry(), allowed_danger_levels=allowed)
+            registry = get_registry()
+
+            # ── 工具召回：按当前 goal 收敛工具目录 ──
+            # 从最后一条 user 消息取 goal；召回失败/无结果时回退全量（安全降级）。
+            goal = ""
+            for m in reversed(ctx.messages):
+                content = (getattr(m, "content", "") or "").strip()
+                if getattr(m, "role", "") != "user" or not content:
+                    continue
+                # 跳过 verifier/engine 注入的 harness 反馈，取真实用户诉求
+                if content.startswith("[Harness]"):
+                    continue
+                goal = content
+                break
+            names = None
+            if goal:
+                from tools.discovery.semantics.index.strategies.shortlist import (
+                    select_tool_names,
+                )
+                try:
+                    names = select_tool_names(
+                        goal, registry,
+                        failures=getattr(ctx, "failures", None),
+                        mode=ctx.mode,
+                        # 元工具始终保留：回答阶段补读大结果需要它
+                        always_keep=("read_tool_result",),
+                        strategy=get_tool_shortlister(),
+                    )
+                except Exception:
+                    logger.exception("[deps] tool recall failed; using full catalog")
+
+            return to_openai_tools(
+                registry, allowed_danger_levels=allowed, shortlist=names,
+            )
 
         decider = Decider(get_llm(), tools_schema_provider=_tools_schema)
         from core.memory import mem0_layer as _mem0
@@ -164,7 +189,11 @@ def get_task_engine():
             approvals=approvals, memory_writer=_mem0,
         )
         recorder = StepRecorder(get_session_memory)
-        verifier = ArtifactVerifier()
+        # LLM 主判定（语义层完成度审计）+ ArtifactVerifier 确定性兜底
+        verifier = LLMCompletionVerifier(
+            llm_provider=get_llm,
+            deterministic=ArtifactVerifier(),
+        )
 
         _task_engine = TaskEngine(
             decider=decider, executor=executor,

@@ -1,11 +1,13 @@
-"""LLM Provider：在线（OpenAI 兼容）+ 本地 + 多模态。
+"""LLM Provider：唯一文本 LLM API（硅基流动 OpenAI 兼容接口）+ 可选多模态。
 
-重构点：
+设计约定（2026-12-09）：
+    - 所有文本生成 / function calling 只走 SiliconFlow，默认模型 Qwen/Qwen3-8B
+    - 不再按模型名路由 ModelScope / 百炼 / Yundu，也不走本地模型分支
     - generate(messages, tools=None, tool_choice="auto")
         * tools 为空 → 返回字符串（兼容旧调用）
         * tools 非空 → 原生 function calling，返回 {"message": {...}}
     - stream_generate 错误抛异常，不 yield error data
-    - 不在 _add_mode_prompt 里强制前置 system prompt
+    - MultimodalClient 是独立的图片/PDF 分析通道，不参与文本 LLM 路由
 """
 from __future__ import annotations
 
@@ -36,27 +38,25 @@ def _read_number(cfg, name: str, default, cast):
         return default
 
 
-from .local_model import get_local_model_service, ModelSource
-
-
 # 统一异常定义在 core.ports，此处 re-export 保持旧 import 兼容。
 from core.ports import ContextLengthExceeded
 
 
-class ModelScopeLLM:
-    """OpenAI-compatible online model or local model adapter.
+class LLMProvider:
+    """硅基流动 OpenAI 兼容文本模型适配器（唯一 LLM API）。
 
     关键设计：
-        - __init__ 不加载 langchain_openai，只声明 use_local
-        - 真正的加载发生在 generate / stream_generate 里
+        - __init__ 只读取配置，不加载 langchain_openai
+        - ChatOpenAI 在首次 generate / stream_generate 时惰性创建
         - 生成参数缺省时从配置读取（见 _read_number）
     """
 
     def __init__(self, model: Optional[str] = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None):
         cfg = _cfg()
         if model is None:
-            model = cfg.DEFAULT_MODEL
-        # 2026-12-09：生成参数不再硬编码，统一从配置读（缺省值保持兼容）
+            model = getattr(cfg, "DEFAULT_MODEL", "Qwen/Qwen3-8B")
+        if not model:
+            model = "Qwen/Qwen3-8B"
         if temperature is None:
             temperature = _read_number(cfg, "LLM_TEMPERATURE", 0.7, float)
         if max_tokens is None:
@@ -64,13 +64,9 @@ class ModelScopeLLM:
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.use_local = cfg.MODEL_SOURCE == ModelSource.LOCAL
-        # Decider 用该标记做限流退避，保留本地重构新增的属性
+        # Decider 用该标记做限流退避
         self.is_rate_limited = self._is_rate_limited_model(model)
         self.llm = None          # 延迟到首次使用
-        self.local_service = None
-        if self.use_local:
-            self.local_service = get_local_model_service(cfg.LOCAL_MODEL_CONFIG)
 
     @staticmethod
     def _is_rate_limited_model(model: str) -> bool:
@@ -89,31 +85,25 @@ class ModelScopeLLM:
         except Exception:
             pass
         from langchain_openai import ChatOpenAI
-        _cfg_obj = _cfg()
-        _BAILIAN_MODELS = {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "qwen3.8-flash", "qwen3.8-27b"}
-        _use_bailian = self.model in _BAILIAN_MODELS
-        _use_modelscope = (not _use_bailian) and (
-            self.model.startswith("deepseek-ai/")
-            or self.model.startswith("Qwen/Qwen3-235B")
-            or self.model.startswith("Qwen/Qwen3.5")
+        cfg = _cfg()
+        api_key = getattr(cfg, "SILICONFLOW_API_KEY", "") or ""
+        if not api_key:
+            raise RuntimeError(
+                "未配置 SILICONFLOW_API_KEY，请在 .env 中填写硅基流动 API Key。"
+            )
+        base_url = (
+            getattr(cfg, "SILICONFLOW_BASE_URL", "")
+            or "https://api.siliconflow.cn/v1"
         )
-        if _use_bailian:
-            _api_key = _cfg_obj.BAILIAN_API_KEY
-            _base_url = _cfg_obj.BAILIAN_BASE_URL
-        elif _use_modelscope:
-            _api_key = _cfg_obj.MODESCOPE_API_KEY
-            _base_url = _cfg_obj.MODESCOPE_BASE_URL
-        else:
-            _api_key = _cfg_obj.SILICONFLOW_API_KEY
-            _base_url = _cfg_obj.SILICONFLOW_BASE_URL
-        _route = "Bailian" if _use_bailian else ("ModelScope" if _use_modelscope else "SiliconFlow")
-        logger.info("[provider] routing model=%s to %s", self.model, _route)
+        logger.info(
+            "[provider] LLM=%s via SiliconFlow (%s)", self.model, base_url,
+        )
         self.llm = ChatOpenAI(
             model=self.model,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
-            api_key=_api_key,
-            base_url=_base_url,
+            api_key=api_key,
+            base_url=base_url,
             max_retries=0,  # 重试统一由 Decider 处理
             timeout=120,
         )
@@ -135,10 +125,6 @@ class ModelScopeLLM:
             )
         # 兼容旧调用：返回字符串
         processed = self._add_mode_prompt(messages, mode)
-        if self.use_local:
-            if not self.local_service or not self.local_service.is_loaded:
-                raise RuntimeError("本地模型未加载")
-            return self.local_service.generate(processed)
         self._ensure_llm()
         try:
             return self.llm.invoke(
@@ -207,11 +193,6 @@ class ModelScopeLLM:
 
     def stream_generate(self, messages, mode="quick", timeout=None):
         processed = self._add_mode_prompt(messages, mode)
-        if self.use_local:
-            if not self.local_service or not self.local_service.is_loaded:
-                raise RuntimeError("本地模型未加载")
-            yield from self.local_service.stream_generate(processed)
-            return
         self._ensure_llm()
         try:
             for chunk in self.llm.stream(
@@ -296,13 +277,26 @@ class ModelScopeLLM:
         return out
 
 
+# 兼容旧 import（rag/* 等模块仍使用 ModelScopeLLM 这个名字）
+ModelScopeLLM = LLMProvider
+
+
 class MultimodalClient:
+    """独立多模态通道（图片/PDF），不参与文本 LLM 路由。"""
+
     def __init__(self):
         self.client = None
 
     def _ensure_client(self):
         if self.client is not None:
             return
+        cfg = _cfg()
+        api_key = getattr(cfg, "MODESCOPE_API_KEY", "") or ""
+        if not api_key:
+            raise RuntimeError(
+                "未配置 MODESCOPE_API_KEY，图片/PDF 多模态分析不可用；"
+                "文本 LLM（硅基流动）不受影响。"
+            )
         try:
             from infra.lazy_loader import ensure_module_loaded_sync
             ensure_module_loaded_sync("anthropic")
@@ -310,8 +304,9 @@ class MultimodalClient:
             pass
         import anthropic
         self.client = anthropic.Anthropic(
-            base_url=_cfg().MODESCOPE_BASE_URL,
-            api_key=_cfg().MODESCOPE_API_KEY,
+            base_url=getattr(cfg, "MODESCOPE_BASE_URL", "")
+            or "https://api-inference.modelscope.cn/v1",
+            api_key=api_key,
         )
 
     def stream_analyze(self, messages, max_tokens=4096):

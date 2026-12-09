@@ -68,15 +68,14 @@ def _inject_config_port():
         except Exception:
             from types import SimpleNamespace
             ports.set_config(SimpleNamespace(
-                DEFAULT_MODEL="test-model",
-                LOCAL_MODEL_CONFIG=None,
-                MODESCOPE_API_KEY="",
-                MODESCOPE_BASE_URL="",
+                DEFAULT_MODEL="Qwen/Qwen3-8B",
                 SILICONFLOW_API_KEY="",
-                SILICONFLOW_BASE_URL="",
-                YUNDU_API_KEY="",
-                YUNDU_BASE_URL="",
-                MODEL_SOURCE="online",
+                SILICONFLOW_BASE_URL="https://api.siliconflow.cn/v1",
+                LLM_TEMPERATURE=0.7,
+                LLM_MAX_TOKENS=4096,
+                LLM_CONTEXT_WINDOW=32768,
+                MODESCOPE_API_KEY="",
+                MODESCOPE_BASE_URL="https://api-inference.modelscope.cn/v1",
                 RAG_EMBEDDING_MODEL="BAAI/bge-small-zh-v1.5",
                 LANGFUSE_ENABLED=False,
                 LANGFUSE_PUBLIC_KEY="",

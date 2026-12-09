@@ -252,3 +252,61 @@ def shortlist(
     goal: str, tools: Dict[str, Any], **kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
     return get_shortlist_strategy().shortlist(goal, tools, **kwargs)
+
+
+def select_tool_names(
+    goal: str,
+    registry: Any,
+    *,
+    failures: Any = None,
+    mode: str = "agent",
+    always_keep: Any = None,
+    strategy: Optional[ShortlistStrategy] = None,
+) -> Optional[List[str]]:
+    """面向装配层的工具召回入口（新 engine 主链路使用）。
+
+    职责：
+        1. 从 registry 取全量 metadata，交给 ShortlistStrategy 做语义召回；
+        2. 动态 top_k：失败工具越多，候选面越宽（max(8, 2*failed+3)）；
+        3. 失败降权：近期失败过的工具乘以 0.5，不直接剔除；
+        4. ask 模式：非 safe 工具降权 0.3（真正的过滤由 to_openai_tools 完成）；
+        5. 强制保留元工具（如 read_tool_result，供回答阶段补读）；
+        6. 任何异常 / 无召回结果 → 返回 None，调用方回退全量。
+
+    返回 None 表示"不要用 shortlist 过滤"（全量），返回 list 表示入选工具名。
+    """
+    meta = registry.get_all_metadata() if hasattr(registry, "get_all_metadata") else {}
+    if not goal or not meta:
+        return None
+
+    failed_names = {
+        getattr(f, "tool_name", None) for f in (failures or [])
+        if getattr(f, "tool_name", None)
+    }
+    top_k = max(8, 2 * len(failed_names) + 3)
+
+    overrides: Dict[str, float] = {n: 0.5 for n in failed_names if n in meta}
+    if mode == "ask":
+        for n, m in meta.items():
+            if getattr(m, "danger_level", "safe") != "safe":
+                overrides[n] = 0.3
+
+    strat = strategy or get_shortlist_strategy()
+    try:
+        picked = strat.shortlist(
+            goal, meta,
+            weight_overrides=overrides or None,
+            top_k=top_k,
+        )
+    except Exception:
+        logger.exception("[shortlist] select_tool_names failed; fallback to full")
+        return None
+
+    if not picked:
+        return None
+
+    names = list(picked.keys())
+    for n in (always_keep or ()):
+        if n in meta and n not in names:
+            names.append(n)
+    return names

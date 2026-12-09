@@ -50,6 +50,9 @@
 | `backend/routes/*` | HTTP 入参解析、SSE 头、错误包装 | `create_*_router()` |
 | `core/task/service.py` | 任务编排服务（SSE 流、审批、持久化） | `AgentTaskService.stream_task()` |
 | `core/task/state.py` | OrchestratorState（会话历史、成功/失败记录） | |
+| `core/contracts/ledger.py` | WorkingLedger 结构化工作记忆（约束/产物/尝试/缺口/校验），随快照 v3 持久化 | |
+| `core/task/context_governor.py` | 分区 token 预算 + 反馈固定位（溢出时保 ledger/pins） | `ContextGovernor.fit` |
+| `core/task/verifier.py` | ArtifactVerifier 确定性兜底 + LLMCompletionVerifier LLM 主判定 | `check_async` |
 | `core/llm/provider.py` | ModelScopeLLM（在线）、MultimodalClient（多模态） | `ModelScopeLLM.generate()` |
 | `core/llm/local_model.py` | 本地模型加载与生成 | |
 | `core/memory/` | 会话持久化 + Mem0 结构化记忆 | |

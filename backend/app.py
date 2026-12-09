@@ -29,16 +29,7 @@ configure_hf_env()
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.config import (
-    ALLOWED_CORS_ORIGINS,
-    DEFAULT_MODEL,
-    LOCAL_MODEL_CONFIG,
-    MODEL_SOURCE,
-    MODESCOPE_API_KEY,
-    MODESCOPE_BASE_URL,
-    SILICONFLOW_API_KEY,
-    SILICONFLOW_BASE_URL,
-)
+from backend.config import ALLOWED_CORS_ORIGINS
 
 # ── B9-b：7 个 factory 从 backend.deps 取 ──
 from .deps import (
@@ -91,13 +82,8 @@ from mcp_client import MCPClientManager, load_mcp_config
 from mcp_client.worker import MCPWorker, MCPManagerProxy
 from core.task.service import AgentTaskService
 
-from core.llm.local_model import (
-    get_local_model_service,
-    download_model_from_modelscope,
-    ModelSource,
-)
 from core.llm.provider import (
-    ModelScopeLLM as LLMService,
+    LLMProvider as LLMService,
     MultimodalClient as MultimodalService,
 )
 from rag import LocalRAGService
