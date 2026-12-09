@@ -16,8 +16,17 @@ def inject_memory_intent(
 ) -> List[str]:
     """把 mem0 里 user_intent 类事实注入 tool_context。失败静默。"""
     try:
-        from core.memory.mem0_layer import recall_recent_facts
+        from core.memory.mem0_layer import recall_recent_facts, recall_preferences
         _facts = recall_recent_facts(session_id, limit=6) if session_id else []
+        # 跨会话偏好优先注入（用户级稳定偏好，不应被会话意图淹没）
+        _prefs = recall_preferences(limit=5) or []
+        if _prefs:
+            tool_context = list(tool_context or [])
+            tool_context.append(
+                "## 用户长期偏好（跨会话）\n"
+                + "\n".join(f"- {p[:150]}" for p in _prefs)
+                + "\n**注意**：这些是用户稳定偏好，回答时应遵守。"
+            )
         _intent_facts = [
             f for f in (_facts or [])
             if f and not re.match(r"^[A-Za-z]:[\\/]|^/", f)
@@ -54,6 +63,66 @@ def trim_history(
             content = content[:limit] + "..."
         out.append({"role": role, "content": content})
     return out
+
+
+def get_answer_budget_tokens(default: int = 8000) -> int:
+    """answer 阶段 prompt 的 token 预算（与 decide 共用配置）。"""
+    try:
+        from core import ports
+        cfg = ports.get_config()
+        value = getattr(cfg, "LLM_PROMPT_BUDGET_TOKENS", None)
+        if value is None:
+            return default
+        return max(1200, int(value))
+    except (TypeError, ValueError):
+        return default
+    except Exception:
+        return default
+
+
+def compress_answer_messages(
+    messages: List[Dict[str, str]],
+    budget_tokens: int,
+) -> List[Dict[str, str]]:
+    """把 answer messages 压进 token 预算。
+
+    - 历史（除最后一条 user prompt）分配 25% 预算，优先保留最近消息；
+    - 最后一条 prompt（含工具执行结果）分配 75%，按尾部保留（输出格式在结尾）。
+    """
+    from infra.token_budget import estimate_tokens, truncate_to_tokens
+
+    if not messages:
+        return messages
+    total = sum(estimate_tokens(m.get("content") or "") for m in messages)
+    if total <= budget_tokens:
+        return messages
+
+    prior = messages[:-1]
+    last = messages[-1]
+    prompt_budget = max(600, int(budget_tokens * 0.75))
+    prior_budget = max(0, budget_tokens - prompt_budget)
+
+    kept: List[Dict[str, str]] = []
+    used = 0
+    for m in reversed(prior):
+        content = m.get("content") or ""
+        cost = estimate_tokens(content)
+        if used + cost > prior_budget:
+            remain = prior_budget - used
+            if remain > 40:
+                kept.append({
+                    "role": m.get("role", "user"),
+                    "content": truncate_to_tokens(content, remain),
+                })
+            break
+        kept.append({"role": m.get("role", "user"), "content": content})
+        used += cost
+    kept.reverse()
+
+    prompt = last.get("content") or ""
+    if estimate_tokens(prompt) > prompt_budget:
+        prompt = truncate_to_tokens(prompt, prompt_budget)
+    return kept + [{"role": last.get("role", "user"), "content": prompt}]
 
 
 def build_answer_messages(
@@ -100,4 +169,6 @@ __all__ = [
     "inject_memory_intent",
     "trim_history",
     "build_answer_messages",
+    "get_answer_budget_tokens",
+    "compress_answer_messages",
 ]

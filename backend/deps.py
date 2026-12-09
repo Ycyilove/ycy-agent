@@ -77,14 +77,18 @@ def get_tool_agent() -> ToolAgent:
 
 
 def get_tool_shortlister():
-    """获取工具筛选器（延迟初始化）。失败返回 None。"""
+    """获取工具筛选器（延迟初始化）。失败返回 None。
+
+    注意：不再显式传 min_score —— 使用 ShortlistStrategy 的调优默认值
+    （STRONG_SCORE=0.55 / DEFAULT_MIN_SCORE=0.35）。此前传 0.10
+    会把大量噪声工具放进 prompt，抵消 shortlist 的作用。
+    """
     global tool_shortlister
     if tool_shortlister is None:
         try:
             from tools.orchestration.tool_shortlister import ToolShortlister
             tool_shortlister = ToolShortlister(
                 top_k=8,
-                min_score=0.10,
                 min_keep=3,
             )
             logger.info("[boot] ToolShortlister created")

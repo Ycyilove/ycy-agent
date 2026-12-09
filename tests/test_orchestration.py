@@ -353,7 +353,10 @@ class TestVerification:
         ("调用 /api/users 接口，确认返回 200", True),
         ("插入用户记录后，查询确认数据已入库", True),
         ("改 config.py 的 DATA_DIR，启动服务确认不报错", True),
-        ("查一下维基百科上维尼修斯的最新状态", True),
+        # 2026-12-09 修正："查询/最新状态"是信息查询语义，不是执行验证
+        # （原规则会把这类 goal 误判为必须验证，导致 done 被反复拦截）
+        ("查一下维基百科上维尼修斯的最新状态", False),
+        ("今天利雅得胜利的比分是多少", False),
         ("你好", False),
     ])
     def test_goal_needs_verification_coverage(self, goal, expected_verify):
@@ -611,6 +614,31 @@ class TestDynamicDiscovery:
         st2 = OrchestratorState.from_snapshot(snap)
         assert st2.recent_discovered_tools == {"mcp__a__b", "mcp__c__d"}
 
+    def test_snapshot_roundtrip_runtime_counters(self):
+        """2026-12-09：补齐的运行时字段必须能经快照往返。"""
+        st = OrchestratorState(goal="x")
+        st.failed_capabilities = {"web_search"}
+        st.discovery_count = 2
+        st._expanded_recall = True
+        st._tool_failure_counts = {"tavily_search": 3}
+        st._recent_insufficient = ["search_knowledge"]
+        st._fallback_applied = "write_docx"
+
+        st2 = OrchestratorState.from_snapshot(st.snapshot())
+        assert st2.failed_capabilities == {"web_search"}
+        assert st2.discovery_count == 2
+        assert st2._expanded_recall is True
+        assert st2._tool_failure_counts == {"tavily_search": 3}
+        assert st2._recent_insufficient == ["search_knowledge"]
+        assert st2._fallback_applied == "write_docx"
+
+    def test_snapshot_old_version_tolerant(self):
+        """旧快照缺字段时必须用默认值，不能崩。"""
+        st2 = OrchestratorState.from_snapshot({"goal": "old"})
+        assert st2.failed_capabilities == set()
+        assert st2.discovery_count == 0
+        assert st2._expanded_recall is False
+
 
 # ═════════════════════════════════════════════════════════════
 # 7. 真实任务回归（原 test_real_task_regressions.py）
@@ -823,3 +851,192 @@ class TestRealTaskRegressions:
         import inspect
         sig = inspect.signature(read_file_range)
         assert "start_line" in sig.parameters
+
+
+# ═════════════════════════════════════════════════════════════
+# 上下文治理（2026-12-09）：历史折叠 + token 预算护栏
+# ═════════════════════════════════════════════════════════════
+
+class TestContextGovernance:
+    def test_history_compaction_folds_early_steps(self):
+        orch = make_orch()
+        state = make_state(goal="多步任务")
+        entries = [
+            f"Step {i}: tool_{i}({{}}) → 成功: ok" for i in range(1, 15)
+        ]
+        out = orch._format_history(entries, "多步任务", state)
+        assert "较早" in out and "已折叠" in out
+        # 最近 5 步保留原文
+        assert "Step 14:" in out
+        assert "Step 10:" in out
+        # 早期步骤被折叠（不出现 Step 1 的原始行）
+        assert "Step 1: tool_1" not in out
+
+    def test_history_short_not_folded(self):
+        orch = make_orch()
+        state = make_state(goal="短任务")
+        entries = [f"Step {i}: tool_{i}({{}}) → 成功: ok" for i in range(1, 5)]
+        out = orch._format_history(entries, "短任务", state)
+        assert "已折叠" not in out
+        assert "Step 1:" in out
+
+    def test_token_budget_guard_truncates_history(self):
+        from tools.orchestration.helpers import estimate_tokens
+
+        orch = make_orch()
+        state = make_state(goal="测试 token 预算")
+        big = "Step %d: search_knowledge({}) → 成功: " + ("内容" * 2000)
+        entries = [big % i for i in range(1, 30)]
+        tools = {"search_knowledge": _make_tool_meta("search_knowledge")}
+        history = "\n".join(entries)
+
+        # 先取无护栏时的基线
+        orch._prompt_budget_tokens = 10 ** 9
+        baseline = orch._assemble_decide_prompt(tools, history, "测试 token 预算")
+        base_tokens = estimate_tokens(baseline)
+
+        # 预算比基线少 200 token → 必须触发护栏
+        orch._prompt_budget_tokens = max(1, base_tokens - 200)
+        prompt = orch._assemble_decide_prompt(tools, history, "测试 token 预算")
+
+        assert "按 token 预算省略" in prompt or "已按 token 预算截断" in prompt
+        assert estimate_tokens(prompt) < base_tokens
+
+
+def _make_tool_meta(name: str):
+    m = MagicMock()
+    m.description = f"{name} desc"
+    m.essential_when = ()
+    m.capability_tags = ()
+    m.input_schema = {"type": "object", "properties": {}, "required": []}
+    m.parameters = {}
+    m.required = []
+    m.danger_level = "safe"
+    m.trust_level = 0
+    m.origin = "builtin"
+    return m
+
+
+# ═════════════════════════════════════════════════════════════
+# 上下文溢出恢复（2026-12-09）：WorkingLedger + Governor + L1/L2
+# ═════════════════════════════════════════════════════════════
+
+class TestOverflowRecovery:
+    def test_ledger_render_keeps_key_facts(self):
+        from core.task.state import WorkingLedger
+
+        lg = WorkingLedger()
+        lg.add_constraint("必须用中文回答")
+        lg.add_artifact("D:/out/report.docx", "write_docx", 2)
+        lg.add_attempt("write_docx", "{}", "success", 2)
+        lg.add_attempt("tavily_search", "{}", "failure", 3, "API key invalid")
+        lg.add_gap("missing_verification", "尚未验证", "运行 run_tests")
+        text = lg.render(goal="生成报告并验证")
+
+        assert "必须用中文回答" in text
+        assert "report.docx" in text
+        assert "tavily_search" in text
+        assert "尚未验证" in text
+        assert "run_tests" in text
+
+    def test_ledger_snapshot_roundtrip(self):
+        st = OrchestratorState(goal="x")
+        st.ledger.add_artifact("a.txt", "write_file", 1)
+        st.ledger.add_gap("missing_action", "还没写", "写文件")
+        st.ledger.add_constraint("不要用英文")
+        st2 = OrchestratorState.from_snapshot(st.snapshot())
+
+        rendered = st2.ledger.render(goal="x")
+        assert "a.txt" in rendered
+        assert "还没写" in rendered
+        assert "不要用英文" in rendered
+
+    def test_governor_keeps_pinned_and_fits_budget(self):
+        from tools.orchestration.context_governor import ContextGovernor, Section
+
+        gov = ContextGovernor(context_window=2000, reserve_output=0, safety=1.0)
+        sections = [
+            Section("pins", "P" * 100, priority=0),
+            Section("history", "H" * 8000, priority=1, keep_tail=True),
+            Section("dir", "D" * 2000, priority=2),
+        ]
+        result = gov.fit(sections)
+
+        assert result.get("pins") == "P" * 100
+        assert "pins" not in result.truncated
+        assert result.tokens_after <= gov.budget_tokens * 1.2
+        assert "history" in result.truncated
+
+    def test_render_feedback_pins_from_state(self):
+        from tools.orchestration.context_governor import render_feedback_pins
+
+        st = OrchestratorState(goal="查一下最新比分")
+        st.known_enums = {"tavily_search": ["basic", "advanced"]}
+        st.unavailable_tools = {"render_document": "not installed"}
+        st.failed_calls[("tavily_search", "{}")] = "Invalid depth"
+        st._recent_insufficient = ["search_knowledge"]
+
+        text = render_feedback_pins(st)
+        assert "tavily_search" in text
+        assert "render_document" in text
+        assert "search_knowledge" in text
+
+    @pytest.mark.asyncio
+    async def test_decide_overflow_rebuilds_from_ledger(self):
+        from core.llm.provider import ContextLengthExceeded
+
+        calls = []
+
+        class FakeLLM:
+            def generate(self, messages, mode="quick", timeout=None):
+                content = messages[0]["content"]
+                calls.append(content)
+                if len(calls) == 1:
+                    raise ContextLengthExceeded("prompt too long")
+                return json.dumps({
+                    "thought": "继续读取",
+                    "tool_name": "read_text_file",
+                    "done": False,
+                })
+
+        agent = MagicMock()
+        agent.list_all_tools = lambda **kw: {}
+        orch = AgentOrchestrator(
+            agent_provider=lambda: agent,
+            llm_provider=lambda: FakeLLM(),
+        )
+        orch._summary_enabled = False  # 强制走 L1，避免额外 LLM 调用
+
+        state = OrchestratorState(goal="修复 f.py")
+        state.ledger.add_artifact("f.py", "edit_file", 1)
+        state.ledger.add_gap("missing_verification", "尚未验证", "跑测试")
+        state.history = [
+            f"Step {i}: tool_{i}({{}}) → 失败: boom" for i in range(1, 8)
+        ]
+        tools = {"read_text_file": _make_tool_meta("read_text_file")}
+
+        step = await orch._decide("修复 f.py", state, tools)
+
+        assert step is not None and step.tool_name == "read_text_file"
+        assert len(calls) >= 2
+        overflow_prompt = calls[1]
+        # 关键：溢出重试必须带台账/反馈，而不是"历史已省略"的空白
+        assert "工作记忆" in overflow_prompt
+        assert "f.py" in overflow_prompt
+        assert "尚未验证" in overflow_prompt
+        assert "(已省略，因上下文超限)" not in overflow_prompt
+
+    def test_compress_answer_messages_within_budget(self):
+        from core.task.answer.prompt_build import compress_answer_messages
+        from infra.token_budget import estimate_tokens
+
+        msgs = [
+            {"role": "user", "content": "u" * 5000},
+            {"role": "assistant", "content": "a" * 5000},
+            {"role": "user", "content": "p" * 20000},
+        ]
+        out = compress_answer_messages(msgs, 2000)
+        total = sum(estimate_tokens(m["content"]) for m in out)
+        assert total <= 2400
+        assert out[-1]["content"]  # 最后一条 prompt 仍在
+        assert len(out) <= len(msgs)

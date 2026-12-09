@@ -146,6 +146,81 @@ def summarize_search_knowledge(
     }
 
 
+def summarize_web_results(
+    payload: Any,
+    *,
+    max_results: int = 5,
+    content_preview_chars: int = 500,
+) -> Optional[Dict[str, Any]]:
+    """对 tavily_search / http_get / fetch_url 等外部搜索/抓取结果做通用摘要。
+
+    P2-根因2修复：这些工具大结果落盘后 answer 阶段 LLM 读不到，
+    必须自动提取核心字段生成摘要塞进 tool_context。
+    """
+    if payload is None:
+        return None
+
+    # 尝试多种常见结构归一化
+    items: List[Dict[str, Any]] = []
+    if isinstance(payload, list):
+        items = [x for x in payload if isinstance(x, dict)][:max_results]
+    elif isinstance(payload, dict):
+        for _key in ("results", "detailed_results", "documents", "items", "data", "content"):
+            _val = payload.get(_key)
+            if isinstance(_val, list):
+                items = [x for x in _val if isinstance(x, dict)][:max_results]
+                break
+        # 单条 dict 也包装成 list
+        if not items:
+            items = [payload]
+
+    if not items:
+        # 纯文本 payload 直接截断
+        text = str(payload)[:content_preview_chars]
+        return {"items": [{"title": "(全文预览)", "url": None, "content_preview": text}]}
+
+    results = []
+    for item in items[:max_results]:
+        title = (
+            item.get("title")
+            or item.get("Title")
+            or item.get("name")
+            or item.get("Name")
+            or "(无标题)"
+        )
+        url = (
+            item.get("url")
+            or item.get("URL")
+            or item.get("link")
+            or item.get("Link")
+            or item.get("href")
+        )
+        content = (
+            item.get("content")
+            or item.get("Content")
+            or item.get("body")
+            or item.get("Body")
+            or item.get("text")
+            or item.get("summary")
+            or item.get("Summary")
+            or ""
+        )
+        published = (
+            item.get("published_date")
+            or item.get("PublishedDate")
+            or item.get("date")
+            or item.get("Date")
+        )
+        results.append({
+            "title": str(title)[:200],
+            "url": url,
+            "published_date": published,
+            "content_preview": str(content)[:content_preview_chars],
+        })
+
+    return {"items": results, "total_results": len(items)}
+
+
 def build_handle_summary(
     task_id: str,
     step_index: int,
@@ -206,6 +281,20 @@ def build_handle_summary(
         logger.info(
             "[tool_result_store] search_knowledge 摘要: %d 文件, 每文件 %d chunk",
             file_count, per_file,
+        )
+    # P2-根因2修复：对所有外部搜索/抓取工具生成通用摘要
+    # answer 阶段 LLM 不跑工具调用，必须把核心内容塞进 tool_context
+    elif (
+        "tavily" in tool_name.lower()
+        or "search" in tool_name.lower()
+        or tool_name in ("http_get", "fetch_url", "web_fetch", "web_search")
+        or "fetch" in tool_name.lower()
+        or "http" in tool_name.lower()
+    ):
+        summary = summarize_web_results(payload, content_preview_chars=600)
+        logger.info(
+            "[tool_result_store] %s 通用摘要: %d items",
+            tool_name, len((summary or {}).get("items", [])),
         )
 
     return {

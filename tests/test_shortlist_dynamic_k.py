@@ -36,3 +36,38 @@ def test_shortlist_module_level_passthrough():
     assert any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     ), f"module-level shortlist should accept **kwargs, got {list(sig.parameters)}"
+
+
+# ═════════════════════════════════════════════════════════════
+# 兼容壳链路（回归：薄壳曾吞掉 top_k / weight_overrides，且 deps 传 min_score=0.10）
+# ═════════════════════════════════════════════════════════════
+
+def test_tool_shortlister_forwards_kwargs():
+    import inspect
+    from tools.orchestration.tool_shortlister import ToolShortlister
+
+    sig = inspect.signature(ToolShortlister.shortlist)
+    for name in ("top_k", "weight_overrides", "with_scores"):
+        assert name in sig.parameters, (
+            f"ToolShortlister.shortlist should accept {name}, got {list(sig.parameters)}"
+        )
+
+
+def test_tool_shortlister_uses_tuned_default_min_score():
+    from tools.orchestration.tool_shortlister import ToolShortlister
+    from tools.semantics.index.strategies.shortlist import ShortlistStrategy
+
+    sl = ToolShortlister()          # 不传 min_score
+    assert sl._impl._min_score == ShortlistStrategy.DEFAULT_MIN_SCORE == 0.35, (
+        f"default min_score should be tuned 0.35, got {sl._impl._min_score}"
+    )
+
+
+def test_deps_shortlister_not_lowered_to_0_10():
+    """backend/deps.py 不应再把 min_score 覆盖成 0.10。"""
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parents[1] / "backend" / "deps.py"
+    text = src.read_text(encoding="utf-8")
+    assert "min_score=0.10" not in text, (
+        "deps.py should not override ShortlistStrategy min_score to 0.10"
+    )

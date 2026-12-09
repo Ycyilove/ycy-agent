@@ -36,6 +36,12 @@ def _norm_filename(name: str) -> str:
     return os.path.basename(s)
 
 
+def estimate_tokens(text: Optional[str]) -> int:
+    """粗略估算 token 数（委托 infra.token_budget，保持历史 import 兼容）。"""
+    from infra.token_budget import estimate_tokens as _est
+    return _est(text)
+
+
 def _format_relative_time(iso_ts: Optional[str], now_ts: float) -> str:
     """把 ISO 时间戳转成「刚刚」/「3 分钟前」/「昨天」这类相对时间。"""
     if not iso_ts:
@@ -119,4 +125,5 @@ __all__ = [
     "_format_relative_time",
     "_build_structured_history",
     "_SucceededSeqView",
+    "estimate_tokens",
 ]

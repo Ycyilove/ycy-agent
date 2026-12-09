@@ -47,6 +47,11 @@ def create_tools_router(agent_provider: Callable[[], Any]) -> APIRouter:
                     "danger_level": metadata.danger_level,
                     "examples": metadata.examples,
                     "origin": metadata.origin,
+                    "capability_tags": list(getattr(metadata, "capability_tags", ()) or ()),
+                    "generality": getattr(metadata, "generality", "specific") or "specific",
+                    "essential_when": list(getattr(metadata, "essential_when", ()) or ()),
+                    "idempotent": getattr(metadata, "idempotent", False),
+                    "trust_level": getattr(metadata, "trust_level", 0),
                 },
             }
         except HTTPException:

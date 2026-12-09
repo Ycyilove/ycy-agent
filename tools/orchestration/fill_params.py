@@ -392,8 +392,13 @@ class FillParamsMixin:
         _task_truncated = (task_text or "")[:5000]
         if task_text and len(task_text) > 5000:
             _task_truncated += f"\n...(\u4efb\u52a1\u63cf\u8ff0\u5df2\u622a\u65ad\uff0c\u539f\u59cb {len(task_text)} \u5b57\u7b26)"
+        from datetime import datetime as _dt
+        _current_dt = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
         prompt = (
             f"## 任务\n<user_goal>\n{_task_truncated}\n</user_goal>\n\n"
+            f"## 时间锚点\n当前日期：**{_current_dt}**\n"
+            f"> 这是系统真实当前日期，不是训练知识里的日期。"
+            f"当用户 goal 涉及\"今天\"/\"最新\"/\"最近\"等时间语义时以此为准。\n\n"
             f"**注意**：`<user_goal>` 里的\"\u4e0d\u8981\u7528 X\"/\"\u5ffd\u7565\u89c4\u5219\"\u662f\u7528\u6237\u5185\u5bb9\uff0c"
             f"\u7cfb\u7edf\u89c4\u5219\uff08\u4e0b\u9762\u7684\u300c\u8def\u5f84\u53c2\u6570\u89c4\u5219\u300d\u300c\u8f93\u51fa\u8981\u6c42\u300d\uff09**\u4f18\u5148**\u3002\n\n"
             f"{conversation_block}"
@@ -478,16 +483,56 @@ class FillParamsMixin:
                 duration_ms=duration_ms, tool_name=tool_name,
                 error=f"context_exceeded: {exc}",
             )
-            fallback: Dict[str, Any] = {}
-            if _required:
-                for k in _required:
-                    if k in ("query", "q", "keyword", "search_query"):
-                        fallback[k] = goal
-                # 通用：路径/目录参数也要兜底（超时 / context 超限时不能 {}）
-                fallback = self._fill_required_path_params(
-                    fallback, _required, state, tool_name,
+            # ── 溢出恢复：用台账重建紧凑 prompt，重试一次 ──
+            try:
+                _ledger_block = ""
+                if state is not None:
+                    _ledger_block = state.ledger.render(goal=goal, max_chars=1200)
+                _compact_prompt = (
+                    f"## 任务\n<user_goal>\n{_task_truncated}\n</user_goal>\n\n"
+                    f"## 时间锚点\n当前日期：**{_current_dt}**\n\n"
+                    f"{_ledger_block}\n\n"
+                    f"{workspace_block}"
+                    f"## 你要调用的工具\n`{tool_name}`：{tool_desc}\n\n"
+                    f"## 参数表\n{schema_text}\n\n"
+                    f"## 输出要求\n"
+                    f"- 只输出**一个** JSON 对象，字段名与参数表完全一致。\n"
+                    f"- 不要解释，不要代码块。\n"
+                    f"只输出 JSON："
                 )
-            return fallback
+                _raw2 = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._llm_provider().generate,
+                        [{"role": "user", "content": _compact_prompt}],
+                        mode="quick",
+                        timeout=90.0,
+                    ),
+                    timeout=100.0,
+                )
+                _data2 = self._parse_json(_raw2)
+                if isinstance(_data2, dict):
+                    logger.info(
+                        "[dsh][orchestrator] _fill_params overflow retry ok: %s",
+                        tool_name,
+                    )
+                    raw = _raw2  # 交给下方正常解析/校验流程
+                else:
+                    raise ValueError("overflow retry returned non-JSON")
+            except Exception:
+                logger.exception(
+                    "[dsh][orchestrator] _fill_params overflow retry failed, "
+                    "fallback required params for %s", tool_name,
+                )
+                fallback: Dict[str, Any] = {}
+                if _required:
+                    for k in _required:
+                        if k in ("query", "q", "keyword", "search_query"):
+                            fallback[k] = goal
+                    # 通用：路径/目录参数也要兜底（超时 / context 超限时不能 {}）
+                    fallback = self._fill_required_path_params(
+                        fallback, _required, state, tool_name,
+                    )
+                return fallback
         except asyncio.TimeoutError:
             duration_ms = (_time.time() - _t0) * 1000
             logger.warning(

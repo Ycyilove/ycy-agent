@@ -53,7 +53,7 @@ class ApprovalStore:
         return rec
 
     def decide(self, approval_id: str, session_id: str, action: str) -> bool:
-        if action not in ("allow", "deny", "allow-always"):
+        if action not in ("allow", "allow-session", "deny", "allow-always"):
             return False
         with self._lock:
             rec = self._records.get(approval_id)

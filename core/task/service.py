@@ -643,6 +643,82 @@ class AgentTaskService:
                 return str(payload)
         return str(payload)
 
+    @staticmethod
+    def _format_knowledge_for_context(
+        payload: Any, *, max_tokens: int = 6000, per_chunk_chars: int = 800
+    ) -> Optional[str]:
+        """把 search_knowledge 结果格式化成 answer 阶段可直接阅读的文本。
+
+        根因（2026-12-09）：answer 阶段的 tool_context 曾用 _PRODUCTIVE_KEYS
+        白名单过滤，search_knowledge 的正文在 chunks[].text（不在白名单），
+        而顶层 resources=[] 在白名单 → 最终只剩 {"resources": []} 进 prompt，
+        LLM 因此误判"没有检索到相关内容"。
+
+        2026-12-09 架构改进：改用 token 预算（而非字符粗截断）+ 单 chunk 上限，
+        保证多个片段都能进入上下文，而不是被一个超长片段吃掉预算。
+
+        返回 None 表示不是知识库检索结构，调用方走原逻辑。
+        """
+        if not isinstance(payload, dict):
+            return None
+        chunks = payload.get("chunks")
+        if not isinstance(chunks, list):
+            return None
+
+        def _est_tokens(text: str) -> int:
+            """粗估 token：中文约 1.5 字符/token，其他约 4 字符/token。"""
+            if not text:
+                return 0
+            cn = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+            return int(cn / 1.5 + (len(text) - cn) / 4) + 1
+
+        files: List[str] = []
+        lines: List[str] = []
+        seen = set()
+        used_tokens = 0
+        truncated = False
+        for c in chunks:
+            if not isinstance(c, dict):
+                continue
+            fn = c.get("filename") or "(unknown)"
+            if fn not in files:
+                files.append(fn)
+            text = (c.get("text") or "").strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            # 单 chunk 上限：避免一个超长段落吃掉全部预算
+            if len(text) > per_chunk_chars:
+                text = text[:per_chunk_chars] + "…"
+            line = f"[{len(lines) + 1}] ({fn}) {text}"
+            cost = _est_tokens(line)
+            if lines and used_tokens + cost > max_tokens:
+                truncated = True
+                break
+            lines.append(line)
+            used_tokens += cost
+
+        if not lines:
+            return (
+                f"📚 知识库检索：命中 {len(chunks)} 个片段，但文本为空。"
+                f"（顶层 resources=[] 表示无嵌入附件，不代表无内容）"
+            )
+
+        head = (
+            f"📚 知识库检索命中 {len(lines)} 个正文片段，来自 {len(files)} 个文件："
+            f"{', '.join(files[:5])}\n"
+            f"说明：正文在 chunks[].text；顶层 resources/paths 是嵌入附件，"
+            f"文本类文件为空属正常，不要据此判定「无内容」。\n\n"
+            f"📝 内容片段：\n"
+        )
+        tail = ""
+        if truncated:
+            tail = (
+                f"\n...(共 {len(chunks)} 个片段，已按 token 预算展示 {len(lines)} 个；"
+                f"完整结果可用 read_tool_result 读取)"
+            )
+        return head + "\n".join(lines) + tail
+
     def _extract_resources_from_tool_result(
         self,
         result: ToolCallResult,
@@ -1028,27 +1104,34 @@ class AgentTaskService:
         if tool_execution_context is not None:
             try:
                 if result.success and result.result is not None:
-                    handle = build_handle_summary(
-                        task_id=task_id,
-                        step_index=0,
-                        tool_name=tool_call.tool_name,
-                        payload=result.result,
-                        max_inline_tokens=4000,
-                    )
-                    if handle.get("inline"):
-                        payload_text = self._compact_tool_payload(result.result)
+                    # 知识库检索专用：正文在 chunks[].text，直接给可读文本
+                    _knowledge_text = self._format_knowledge_for_context(result.result)
+                    if _knowledge_text is not None:
                         tool_execution_context.append(
-                            f"【工具 {tool_call.tool_name} 返回】\n{payload_text[:8000]}"
+                            f"【工具 {tool_call.tool_name} 返回】\n{_knowledge_text}"
                         )
                     else:
-                        summary_text = json.dumps(
-                            handle.get("summary") or {}, ensure_ascii=False, default=str
+                        handle = build_handle_summary(
+                            task_id=task_id,
+                            step_index=0,
+                            tool_name=tool_call.tool_name,
+                            payload=result.result,
+                            max_inline_tokens=4000,
                         )
-                        tool_execution_context.append(
-                            f"【工具 {tool_call.tool_name} 返回】\n"
-                            f"⚠️ 完整结果已卸载，result_id=`{handle.get('result_id')}`\n"
-                            f"调用 `read_tool_result` 按需读取。\n\n{summary_text[:4000]}"
-                        )
+                        if handle.get("inline"):
+                            payload_text = self._compact_tool_payload(result.result)
+                            tool_execution_context.append(
+                                f"【工具 {tool_call.tool_name} 返回】\n{payload_text[:8000]}"
+                            )
+                        else:
+                            summary_text = json.dumps(
+                                handle.get("summary") or {}, ensure_ascii=False, default=str
+                            )
+                            tool_execution_context.append(
+                                f"【工具 {tool_call.tool_name} 返回】\n"
+                                f"⚠️ 完整结果已卸载，result_id=`{handle.get('result_id')}`\n"
+                                f"调用 `read_tool_result` 按需读取。\n\n{summary_text[:4000]}"
+                            )
             except Exception:
                 logger.exception("累积工具结果失败")
 
@@ -1233,61 +1316,73 @@ class AgentTaskService:
                         else ""
                     )
 
-                    handle = build_handle_summary(
-                        task_id=task_id,
-                        step_index=event["step"],
-                        tool_name=tool_call.tool_name,
-                        payload=result.result,
-                        max_inline_tokens=2000,
+                    # 知识库检索专用：正文在 chunks[].text，不能被白名单过滤掉
+                    _knowledge_text = (
+                        self._format_knowledge_for_context(result.result)
+                        if result.success
+                        else None
                     )
-
-                    if handle.get("inline"):
-                        # 小结果：只保留"产出型"字段，中间过程 log 已在 state.history
-                        _PRODUCTIVE_KEYS = (
-                            "new_path", "output_path", "file_path",
-                            "resources", "columns", "rows", "url",
-                            "content", "content_preview", "text",
-                            "message", "summary",
-                        )
-                        if isinstance(result.result, dict):
-                            productive = {
-                                k: v for k, v in result.result.items()
-                                if k in _PRODUCTIVE_KEYS
-                            }
-                            if productive:
-                                payload_text = json.dumps(
-                                    productive, ensure_ascii=False, default=str,
-                                )
-                            else:
-                                payload_text = self._compact_tool_payload(result.result)
-                        else:
-                            payload_text = self._compact_tool_payload(result.result)
+                    if _knowledge_text is not None:
                         tool_execution_context.append(
                             f"【工具 {tool_call.tool_name} 返回（{tag}）】"
-                            f"{err_note}\n{payload_text[:3000]}"
+                            f"{err_note}\n{_knowledge_text}"
                         )
                     else:
-                        # 大结果：句柄 + 摘要
-                        summary = handle.get("summary")
-                        if summary:
-                            summary_text = json.dumps(
-                                summary, ensure_ascii=False, default=str
+                        handle = build_handle_summary(
+                            task_id=task_id,
+                            step_index=event["step"],
+                            tool_name=tool_call.tool_name,
+                            payload=result.result,
+                            max_inline_tokens=2000,
+                        )
+
+                        if handle.get("inline"):
+                            # 小结果：只保留"产出型"字段，中间过程 log 已在 state.history
+                            _PRODUCTIVE_KEYS = (
+                                "new_path", "output_path", "file_path",
+                                "resources", "columns", "rows", "url",
+                                "content", "content_preview", "text",
+                                "message", "summary", "chunks",
+                            )
+                            if isinstance(result.result, dict):
+                                productive = {
+                                    k: v for k, v in result.result.items()
+                                    if k in _PRODUCTIVE_KEYS
+                                }
+                                if productive:
+                                    payload_text = json.dumps(
+                                        productive, ensure_ascii=False, default=str,
+                                    )
+                                else:
+                                    payload_text = self._compact_tool_payload(result.result)
+                            else:
+                                payload_text = self._compact_tool_payload(result.result)
+                            tool_execution_context.append(
+                                f"【工具 {tool_call.tool_name} 返回（{tag}）】"
+                                f"{err_note}\n{payload_text[:3000]}"
                             )
                         else:
-                            summary_text = "（摘要不可用，请用 read_tool_result 读取）"
+                            # 大结果：句柄 + 摘要
+                            summary = handle.get("summary")
+                            if summary:
+                                summary_text = json.dumps(
+                                    summary, ensure_ascii=False, default=str
+                                )
+                            else:
+                                summary_text = "（摘要不可用，请用 read_tool_result 读取）"
 
-                        tool_execution_context.append(
-                            f"【工具 {tool_call.tool_name} 返回（{tag}）】{err_note}\n"
-                            f"⚠️ 完整结果过大（约 {handle.get('estimated_tokens')} tokens），"
-                            f"已卸载到磁盘。\n"
-                            f"result_id: `{handle.get('result_id')}`\n"
-                            f"handle: `{handle.get('handle_path')}`\n"
-                            f"如需完整内容，调用 `read_tool_result` 工具，"
-                            f"参数 result_id=`{handle.get('result_id')}`、task_id=`{task_id}`，"
-                            f"可指定 filename 和 start_index 分页读取。\n\n"
-                            f"## 摘要（每个文档采样 {len((summary or {}).get('files', []))} 个文档）\n"
-                            f"{summary_text[:2000]}"
-                        )
+                            tool_execution_context.append(
+                                f"【工具 {tool_call.tool_name} 返回（{tag}）】{err_note}\n"
+                                f"⚠️ 完整结果过大（约 {handle.get('estimated_tokens')} tokens），"
+                                f"已卸载到磁盘。\n"
+                                f"result_id: `{handle.get('result_id')}`\n"
+                                f"handle: `{handle.get('handle_path')}`\n"
+                                f"如需完整内容，调用 `read_tool_result` 工具，"
+                                f"参数 result_id=`{handle.get('result_id')}`、task_id=`{task_id}`，"
+                                f"可指定 filename 和 start_index 分页读取。\n\n"
+                                f"## 摘要（每个文档采样 {len((summary or {}).get('files', []))} 个文档）\n"
+                                f"{summary_text[:2000]}"
+                            )
                 except Exception:
                     logger.exception("累积工具结果失败")
 
@@ -1836,6 +1931,30 @@ class AgentTaskService:
             except Exception:
                 logger.exception("同步 ApprovalStore.decide 失败: %s", approval_id)
 
+            # ── 授权时效：allow-session / allow-always 落授权规则 ──
+            # 原实现 allow-always 与 allow 等价（下次仍要审批），这里补齐真正的时效分层。
+            if action in ("allow-session", "allow-always"):
+                try:
+                    from tools.security.grants import get_grant_store
+                    from tools.security.approval import ApprovalStore
+                    meta = self._agent_provider().list_all_tools().get(
+                        pending.tool_call.tool_name
+                    )
+                    danger = getattr(meta, "danger_level", "safe") if meta else "safe"
+                    get_grant_store().grant(
+                        tool_name=pending.tool_call.tool_name,
+                        action=action,
+                        session_id=pending.session_id,
+                        params=pending.tool_call.parameters or {},
+                        params_hash=ApprovalStore._hash_params(
+                            pending.tool_call.tool_name,
+                            pending.tool_call.parameters or {},
+                        ),
+                        danger_level=danger,
+                    )
+                except Exception:
+                    logger.exception("记录授权规则失败: action=%s", action)
+
             # ── 落盘审批决策 ──
             try:
                 from infra.debug_log.llm import dump_llm_call
@@ -1849,13 +1968,13 @@ class AgentTaskService:
                         "task_id": task_id,
                         "session_id": pending.session_id,
                         "action": action,
-                        "allowed": action in {"allow", "allow-always"},
+                        "allowed": action in {"allow", "allow-session", "allow-always"},
                     },
                 )
             except Exception:
                 logger.exception("[dsh][task_service] dump approval_decision failed")
 
-            if action not in {"allow", "allow-always"}:
+            if action not in {"allow", "allow-session", "allow-always"}:
                 rejected = self._step(
                     pending.step_id,
                     f"已拒绝：{pending.title}",

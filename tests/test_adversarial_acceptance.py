@@ -71,7 +71,7 @@ def test_adversarial_truncated_read_warning():
 def test_adversarial_rag_hallucination_rejected():
     """用户问知识库，但 grounding_chunks=0，不能靠普通工具蒙混过关。"""
     state = _mock_state(
-        goal="请根据知识库告诉我杨灿垣得了什么奖",
+        goal="请根据知识库告诉我张伟得了什么奖",
         written_paths=set(),
         read_paths=set(),
         grounding_chunks=0  # 没召回任何 chunk
@@ -84,7 +84,7 @@ def test_adversarial_rag_hallucination_rejected():
 def test_adversarial_fake_rag_grounded():
     """如果 grounding_chunks > 0，可以通过。"""
     state = _mock_state(
-        goal="请根据知识库告诉我杨灿垣得了什么奖",
+        goal="请根据知识库告诉我张伟得了什么奖",
         grounding_chunks=2
     )
     audit = run_audit(state.goal, state)

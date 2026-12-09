@@ -136,6 +136,22 @@ RAG_CONTEXTUAL_MIN_CHARS = int(os.getenv('RAG_CONTEXTUAL_MIN_CHARS', '80'))
 # 24000 字符 ≈ 中文 16000 token / 英文 6000 token
 LLM_PROMPT_BUDGET_CHARS = int(os.getenv('LLM_PROMPT_BUDGET_CHARS', '24000'))
 
+# 单次 prompt 的 token 硬预算（字符预算之外的二次护栏，
+# 防止中文长历史把 8K/16K context 模型撑爆）
+LLM_PROMPT_BUDGET_TOKENS = int(os.getenv('LLM_PROMPT_BUDGET_TOKENS', '8000'))
+
+# LLM 生成参数（此前 max_tokens=2048 硬编码，长回答会被截断）
+LLM_MAX_TOKENS = int(os.getenv('LLM_MAX_TOKENS', '4096'))
+LLM_TEMPERATURE = float(os.getenv('LLM_TEMPERATURE', '0.7'))
+
+# 模型上下文窗口（用于 ContextGovernor 预算；缺省保守 32K）
+LLM_CONTEXT_WINDOW = int(os.getenv('LLM_CONTEXT_WINDOW', '32768'))
+
+# 是否允许 L2 语义摘要（额外的 LLM 调用，可在小模型/低成本场景关闭）
+LLM_SUMMARY_ENABLED = os.getenv('LLM_SUMMARY_ENABLED', 'true').lower() in (
+    '1', 'true', 'yes', 'on',
+)
+
 # history 占总预算的比例（history 是最大变量）
 LLM_HISTORY_BUDGET_RATIO = float(os.getenv('LLM_HISTORY_BUDGET_RATIO', '0.4'))
 

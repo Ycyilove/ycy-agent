@@ -131,6 +131,18 @@ class SecurityGateway:
           2) ApprovalStore.verify() 通过（id 未过期/已消费/参数未被篡改）
         消除原先只查集合、丢失参数绑定校验的安全缺口。
         """
+        # 优先查持久化授权规则（allow-session / allow-always）
+        try:
+            from tools.security.grants import get_grant_store
+            from tools.security.approval import ApprovalStore
+            params_hash = ApprovalStore._hash_params(tool_name, params)
+            if get_grant_store().is_granted(
+                tool_name, params_hash, params, ctx.session_id
+            ):
+                return True
+        except Exception:
+            logger.exception("[security] grant check failed")
+
         approval_id = params.get("__approval_id__")
         if not approval_id or approval_id not in ctx.approved_approval_ids:
             return False

@@ -38,6 +38,35 @@ logger = logging.getLogger(__name__)
 
 class RunMixin:
     """主循环 + 辅助方法。self 是 AgentOrchestrator。"""
+
+    _STEP_TOOL_RE = re.compile(r"Step\s+\d+:\s*([A-Za-z0-9_\-]+)\(")
+
+    @classmethod
+    def _summarize_early_steps(cls, older: List[str]) -> str:
+        """把较早的历史折叠成一行确定性摘要（不调 LLM）。
+
+        只保留"涉及哪些工具 / 哪些失败过"，细节交给
+        describe_recent_attempts + last_thinking。
+        """
+        tools: List[str] = []
+        failed: List[str] = []
+        for entry in older:
+            m = cls._STEP_TOOL_RE.search(entry or "")
+            if not m:
+                continue
+            name = m.group(1)
+            if name not in tools:
+                tools.append(name)
+            if ("失败" in entry) or ("❌" in entry):
+                if name not in failed:
+                    failed.append(name)
+        msg = f"...(较早 {len(older)} 步已折叠"
+        if tools:
+            msg += f"；涉及工具：{', '.join(tools[:8])}"
+        if failed:
+            msg += f"；失败工具：{', '.join(failed[:5])}"
+        return msg + ")"
+
     def _format_history(self, history: List[str], goal: str, state: OrchestratorState) -> str:
         reminder = (
             f"## 提醒\n"
@@ -48,7 +77,18 @@ class RunMixin:
         )
         if not history:
             return f"(尚无步骤)\n\n{reminder}"
-        body = "\n".join(history)
+
+        # ── 历史确定性压缩（2026-12-09）──
+        # 长任务的历史会线性膨胀；只保留最近 N 步原文，
+        # 更早的折叠成"涉及工具/失败工具"一行，避免早期细节淹没近期状态。
+        keep = max(1, int(getattr(self, "_compact_keep_recent", 5)))
+        trigger = max(keep * 2, 10)
+        if len(history) > trigger:
+            older = history[:-keep]
+            recent = history[-keep:]
+            body = self._summarize_early_steps(older) + "\n" + "\n".join(recent)
+        else:
+            body = "\n".join(history)
         return f"{body}\n\n{reminder}"
 
     def _parse_json(self, text: str) -> Optional[dict]:
@@ -344,9 +384,12 @@ class RunMixin:
     def _extract_enum_from_error(result: Any) -> Dict[str, List[str]]:
         """通用：从工具返回的错误里提取合法枚举值。
 
-        MCP server 常在错误信息里写：
-            "Tool desconocida o no soportada: 'None'. Disponibles: ['render_document', 'create_word', ...]"
-        这里提取枚举列表，返回 {tool_name: [合法值, ...]}，调用方存入 state.known_enums。
+        P2-修复：扩展了多种常见 API 错误格式识别：
+            - "Tool desconocida o no soportada: 'None'. Disponibles: ['render_document', ...]"
+            - "Invalid search depth. Must be 'ultra-fast', 'fast', 'basic' or 'advanced'."
+            - "xxx must be one of: 'a', 'b', 'c'"
+            - "Valid values: ['a', 'b', 'c']"
+        提取枚举列表，返回 {tool_name: [合法值, ...]}，调用方存入 state.known_enums。
         """
         import re as _re
         import json as _json
@@ -372,24 +415,91 @@ class RunMixin:
         elif payload is not None:
             blobs.append(str(payload))
 
-        pat = _re.compile(
-            r"(?:Disponibles|Available|supported|options?)\s*[:=]\s*\[([^\]]+)\]",
-            _re.IGNORECASE,
-        )
+        # 多组正则覆盖不同 API 的枚举错误格式
+        _PATTERNS = [
+            # 1. Disponibles / Available / supported / options / valid values : [items]
+            _re.compile(
+                r"(?:Disponibles|Available|supported|options?|valid\s+values?)\s*[:=]\s*\[([^\]]+)\]",
+                _re.IGNORECASE,
+            ),
+            # 2. Must be 'a', 'b', 'c' or 'd'   ← Tavily 格式！
+            _re.compile(
+                r"(?:must\s+be|should\s+be|valid\s+options?|choose\s+from)\s*[:=]?\s*"
+                r"((?:'[^']+'\s*(?:,\s*|\s+or\s+|\s+und\s+))+['\"]?[^'\"]+['\"]?)",
+                _re.IGNORECASE,
+            ),
+            # 3. Must be one of: 'a', 'b', 'c'
+            _re.compile(
+                r"(?:must\s+be|should\s+be)\s+(?:one\s+of|among|from)\s*[:=]?\s*"
+                r"((?:'[^']+'\s*(?:,\s*|\s+or\s+))+['\"]?[^'\"]+['\"]?)",
+                _re.IGNORECASE,
+            ),
+        ]
+
+        def _parse_quoted_list(raw: str) -> List[str]:
+            """从 'a', 'b', 'c' or 'd' 或 "a", "b", "c" 格式里解析。"""
+            # 提取所有被引号包裹的 token
+            quotes = _re.findall(r"['\"]([^'\"]+)['\"]", raw)
+            if quotes:
+                return [q.strip() for q in quotes if q.strip()]
+            # 退而求其次：按逗号/ or / und 分割
+            parts = _re.split(r",|\s+or\s+|\s+und\s+", raw)
+            return [p.strip(" '\"") for p in parts if p.strip(" '\"")]
+
         found: List[str] = []
         for blob in blobs:
-            for m in pat.finditer(blob):
-                raw = m.group(1)
-                items = [
-                    _re.sub(r"^[\s\'\"]+|[\s\'\"]+$", "", x)
-                    for x in raw.split(",")
-                ]
-                items = [x for x in items if x]
-                if items:
-                    found = items
+            for pat in _PATTERNS:
+                for m in pat.finditer(blob):
+                    raw = m.group(1)
+                    if "[" in raw and "]" in raw:
+                        # 方括号格式：直接 split
+                        items = [
+                            _re.sub(r"^[\s'\"]+|[\s'\"]+$", "", x)
+                            for x in raw.split(",")
+                        ]
+                        items = [x for x in items if x]
+                    else:
+                        items = _parse_quoted_list(raw)
+                    if items:
+                        found = items
+                        break
+                if found:
                     break
             if found:
                 break
+
+        # ── L2 通用 fallback：正则全没匹配到时，暴力抓所有引号 token ──
+        # 覆盖完全陌生的 API 错误格式，比如 "ValueError: depth must be one of ultra-fast or fast"
+        if not found:
+            for blob in blobs:
+                # 抓所有引号包裹的短 token（2-20 字符，排除 JSON 引号和路径）
+                _quoted = _re.findall(r"['\"]([a-zA-Z][a-zA-Z0-9_\-]{1,20})['\"]", blob)
+                # 过滤掉太通用的词（参数名、错误关键字）
+                _SKIP = {
+                    "error", "invalid", "valid", "value", "values", "option",
+                    "options", "must", "should", "required", "parameter",
+                    "param", "field", "true", "false", "null", "none",
+                    "tool", "name", "type", "request", "response", "api",
+                }
+                _candidates = [
+                    q for q in _quoted
+                    if q.lower() not in _SKIP and q != tool_name
+                ]
+                if _candidates:
+                    # 去重 + 保留原序
+                    seen = set()
+                    found = []
+                    for c in _candidates:
+                        if c not in seen:
+                            seen.add(c)
+                            found.append(c)
+                    if found:
+                        logger.info(
+                            "[dsh][orchestrator] enum L2 fallback: %d candidates from quotes",
+                            len(found),
+                        )
+                        break
+
         if not found:
             return {}
         return {tool_name: found}
@@ -586,6 +696,19 @@ class RunMixin:
         elif resume_state is not None and resume_state.workspace_roots:
             state.workspace_roots = list(resume_state.workspace_roots)
 
+        # 台账：从 goal 抽取显式约束（压缩后仍然保留）
+        try:
+            for _line in (raw_goal or "").splitlines():
+                _s = _line.strip()
+                if not _s:
+                    continue
+                if any(k in _s for k in (
+                    "必须", "不要", "禁止", "记住", "默认", "只能", "务必",
+                )):
+                    state.ledger.add_constraint(_s)
+        except Exception:
+            logger.exception("ledger add_constraint failed")
+
         try:
             if not hasattr(state, "successful_tool_sequence"):
                 object.__setattr__(
@@ -595,7 +718,12 @@ class RunMixin:
         except Exception:
             logger.exception("failed to attach successful_tool_sequence view")
 
+        # P0-2: actual_step_index 独立于 for 循环的 step_index，
+        # 每次循环开始递增，continue 后下一轮自动正确避免跳空
+        # 所有 state.history 里的 "Step N:" 都用 actual_step_index
+        actual_step_index = start_step - 1
         for step_index in range(start_step, self._max_steps + 1):
+            actual_step_index += 1
             tools = _refresh_tools()
 
             if allow_mcp_discovery:
@@ -621,6 +749,16 @@ class RunMixin:
                 goal, state, tools, prior_messages=prior_messages,
             )
 
+            # 压缩事件提示（L1/L2 触发时由 _decide 写入，产出 SSE 让用户可见）
+            _compress_note = getattr(state, "_compression_note", None)
+            if _compress_note:
+                state._compression_note = None
+                yield {
+                    "type": "thinking",
+                    "step": step_index,
+                    "thought": f"[上下文压缩] {_compress_note}",
+                }
+
             if (
                 decision is not None
                 and decision.tool_name == "__need_more_tools__"
@@ -632,7 +770,7 @@ class RunMixin:
                 )
                 state._expanded_recall = True
                 state.add_history(
-                    f"Step {step_index}: 工具目录不足，扩大召回重试"
+                    f"Step {actual_step_index}: 工具目录不足，扩大召回重试"
                 )
                 yield {
                     "type": "thinking",
@@ -656,7 +794,7 @@ class RunMixin:
                 state.stop_reason = StopReason.PARTIAL.value
                 state.stop_detail = "当前工具集确实无法完成该任务"
                 state.add_history(
-                    f"Step {step_index}: 工具集不足（已扩大召回仍无解），终止"
+                    f"Step {actual_step_index}: 工具集不足（已扩大召回仍无解），终止"
                 )
                 yield {
                     "type": "done",
@@ -694,7 +832,7 @@ class RunMixin:
                 ]
                 if _missing:
                     state.add_history(
-                        f"Step {step_index}: {decision.tool_name} "
+                        f"Step {actual_step_index}: {decision.tool_name} "
                         f"缺少必填参数 {_missing}，已跳过"
                     )
                     logger.warning(
@@ -726,7 +864,7 @@ class RunMixin:
             if decision.done:
                 reject = self._validate_done(goal, state)
                 if reject:
-                    state.add_history(f"Step {step_index}: {reject}")
+                    state.add_history(f"Step {actual_step_index}: {reject}")
                     yield {
                         "type": "thinking",
                         "step": step_index,
@@ -744,7 +882,9 @@ class RunMixin:
 
             tool_name = decision.tool_name
             if not tool_name:
-                state.add_history(f"Step {step_index}: 模型未给出工具名，已忽略")
+                # P1-3: 把 LLM 原始 thought 写进 history，帮助 LLM 自我纠正
+                _thought_note = f"\n  当时的推理：{decision.thought}" if decision.thought else ""
+                state.add_history(f"Step {actual_step_index}: 模型未给出工具名，已忽略{_thought_note}")
                 yield {
                     "type": "thinking",
                     "step": step_index,
@@ -762,9 +902,12 @@ class RunMixin:
                         f"请从目录里选实际存在的工具："
                         f"fetch / http_get / search_knowledge 等）"
                     )
+                # P1-3: 把 LLM 原始 thought 写进 history，帮助 LLM 自我纠正
+                _thought_note = f"\n  当时的推理：{decision.thought}" if decision.thought else ""
                 state.add_history(
-                    f"Step {step_index}: 尝试调用无效工具 {tool_name}，已忽略。"
+                    f"Step {actual_step_index}: 尝试调用无效工具 {tool_name}，已忽略。"
                     f"{hint}可用工具（前 10 个）：{available}..."
+                    f"{_thought_note}"
                 )
                 logger.warning(
                     "[dsh][orchestrator] unresolved tool name %r; available=%r; "
@@ -786,7 +929,7 @@ class RunMixin:
 
             intercept = self._intercept_call(tool_name, params, state, tools)
             if intercept:
-                state.add_history(f"Step {step_index}: {intercept}")
+                state.add_history(f"Step {actual_step_index}: {intercept}")
                 logger.info("[dsh][orchestrator] intercepted: %s", intercept)
                 yield {
                     "type": "thinking",
@@ -840,7 +983,7 @@ class RunMixin:
                     }
                     return
                 state.add_history(
-                    f"Step {step_index}: 安全网关拒绝 {tool_name} —— {sec_decision.reason}"
+                    f"Step {actual_step_index}: 安全网关拒绝 {tool_name} —— {sec_decision.reason}"
                 )
                 yield {
                     "type": "thinking",
@@ -907,17 +1050,33 @@ class RunMixin:
 
             log = agent.format_tool_result(result)
             status = self._classify_status(log, result.success)
-            limit_chars = self._HISTORY_LIMITS.get(
-                tool_name, self._DEFAULT_HISTORY_LIMIT
-            )
+            # P1-5: 失败时放宽截断到 2500，且优先保留前500+后500（头尾都看得到关键信号）
+            if not result.success:
+                limit_chars = 2500
+            else:
+                limit_chars = self._HISTORY_LIMITS.get(
+                    tool_name, self._DEFAULT_HISTORY_LIMIT
+                )
             log_for_history = _strip_format_noise(log)
+            # P1-5: 失败时用"头+尾"截断策略，避免 traceback 关键信号被截断
+            if not result.success and len(log_for_history) > limit_chars:
+                _head = log_for_history[:1200]
+                _tail = log_for_history[-1200:]
+                log_for_history = f"{_head}\n...(中间截断)...\n{_tail}"
             state.add_history(
-                f"Step {step_index}: {tool_name}({params}) → {status}: "
+                f"Step {actual_step_index}: {tool_name}({params}) → {status}: "
                 f"{log_for_history[:limit_chars]}"
             )
 
             if result.success:
                 state.mark_success(tool_name, params, step_index)
+                # 结构化台账：成功尝试（压缩后仍可见）
+                try:
+                    state.ledger.add_attempt(
+                        tool_name, params_key(params), "success", actual_step_index,
+                    )
+                except Exception:
+                    logger.exception("ledger add_attempt(success) failed")
                 # 成功后清零该工具的失败预算计数（新的一轮尝试）
                 _counts = getattr(state, "_tool_failure_counts", None)
                 if _counts is not None and tool_name in _counts:
@@ -942,7 +1101,7 @@ class RunMixin:
                         _missing = _wanted - set(_buckets.keys())
                         if _wanted and _missing:
                             state.add_history(
-                                f"Step {step_index} 搜索覆盖提示："
+                                f"Step {actual_step_index} 搜索覆盖提示："
                                 f"计划覆盖 {sorted(_wanted)}，"
                                 f"实际缺少 {sorted(_missing)}"
                                 f"（实际分桶：{_counts}）"
@@ -985,6 +1144,12 @@ class RunMixin:
                         if art.path:
                             state.written_paths.add((art.path, art.size))
                             found_artifacts = True
+                            try:
+                                state.ledger.add_artifact(
+                                    art.path, tool_name, actual_step_index,
+                                )
+                            except Exception:
+                                logger.exception("ledger add_artifact failed")
                     
                     # 兜底：如果没有嗅探到产物，尝试从参数提取路径
                     if not found_artifacts:
@@ -996,6 +1161,12 @@ class RunMixin:
                                 state.written_paths.add((_wp, _size))
                             except Exception:
                                 state.written_paths.add((_wp, 0))
+                            try:
+                                state.ledger.add_artifact(
+                                    _wp, tool_name, actual_step_index,
+                                )
+                            except Exception:
+                                logger.exception("ledger add_artifact(fallback) failed")
 
                     if self._goal_needs_verification(goal):
                         verify = await self._collect_verification(goal, state, tools)
@@ -1004,7 +1175,7 @@ class RunMixin:
                                 state.stop_reason = verify.stop_reason.value
                                 state.stop_detail = verify.gap
                                 state.add_history(
-                                    f"Step {step_index} 校验："
+                                    f"Step {actual_step_index} 校验："
                                     f"{verify.stop_reason.value} — {verify.gap}"
                                 )
                                 yield {
@@ -1016,7 +1187,7 @@ class RunMixin:
                                 return
                             if verify.gap:
                                 state.add_history(
-                                    f"Step {step_index} 验证提示：{verify.gap}\n"
+                                    f"Step {actual_step_index} 验证提示：{verify.gap}\n"
                                     f"建议：{verify.next_hint}"
                                 )
                                 logger.info(
@@ -1069,6 +1240,23 @@ class RunMixin:
                 if assessment is not None and not assessment.sufficient:
                     gap = assessment.gap
                     hint = assessment.next_hint
+                    # 台账：记录"成功但不达标"的缺口（自反馈固定位来源之一）
+                    try:
+                        state.ledger.add_gap(
+                            getattr(assessment.gap_kind, "value", ""),
+                            gap, hint, actual_step_index,
+                        )
+                    except Exception:
+                        logger.exception("ledger add_gap failed")
+                    # P2-8: 记录"成功但不达标"的工具，下一轮 shortlist 降权
+                    if not assessment.should_terminate:
+                        _insuff = getattr(state, "_recent_insufficient", None)
+                        if _insuff is not None:
+                            if tool_name not in _insuff:
+                                _insuff.append(tool_name)
+                            # 只保留最近 5 个，避免无限增长
+                            if len(_insuff) > 5:
+                                state._recent_insufficient = _insuff[-5:]
                     if tool_name in self._MCP_DISCOVERY_TOOLS:
                         cap = params.get("capability", "")
                         for kw in cap.split(","):
@@ -1080,7 +1268,7 @@ class RunMixin:
                         state.stop_reason = assessment.stop_reason.value
                         state.stop_detail = gap
                         state.add_history(
-                            f"Step {step_index} 终止："
+                            f"Step {actual_step_index} 终止："
                             f"{assessment.stop_reason.value} — {gap}"
                         )
                         logger.info(
@@ -1096,7 +1284,7 @@ class RunMixin:
                         return
 
                     assess_msg = (
-                        f"⚠️ Step {step_index} 结果评估：不达标。\n"
+                        f"⚠️ Step {actual_step_index} 结果评估：不达标。\n"
                         f"缺失：{gap}\n"
                         f"建议：{hint}\n"
                         f"**必须继续尝试，不要 done=true。**"
@@ -1151,6 +1339,14 @@ class RunMixin:
                         logger.exception("记录读取内容失败")
             else:
                 state.mark_failure(tool_name, params, result.error or "")
+                # 台账：失败尝试（压缩后仍保留失败原因）
+                try:
+                    state.ledger.add_attempt(
+                        tool_name, params_key(params), "failure",
+                        actual_step_index, result.error or "",
+                    )
+                except Exception:
+                    logger.exception("ledger add_attempt(failure) failed")
                 _fk = (tool_name, params_key(params))
                 state._consecutive_failures[_fk] = (
                     state._consecutive_failures.get(_fk, 0) + 1
@@ -1168,9 +1364,7 @@ class RunMixin:
                     )
 
             # 通用：从错误里提取合法枚举，回填 state.known_enums
-            # （MCP server 的 input_schema 里 operations 是 array of any，
-            #   LLM 只能猜 operation 名；第一次失败后错误里带 Disponibles: [...]，
-            #   这里回填到 state，下次 _fill_params 拼 prompt 时告知 LLM）
+            # ── L1: 正则匹配常见格式 / L2: 通用引号 fallback ──
             try:
                 _enum_map = self._extract_enum_from_error(result)
                 if _enum_map:
@@ -1180,8 +1374,59 @@ class RunMixin:
                             "[dsh][orchestrator] learned %d enum values for %s from error: %r",
                             len(_vals), _tn, _vals[:10],
                         )
+                        # 同时写一条加粗提醒进 history，让 LLM 下一步就能看到
+                        _vals_str = ", ".join(f"'{v}'" for v in _vals[:6])
+                        _more = "" if len(_vals) <= 6 else f" ...（共 {len(_vals)} 个）"
+                        state.add_history(
+                            f"📘 从错误中学习：工具 `{_tn}` 的参数枚举合法值 = "
+                            f"[{_vals_str}{_more}]"
+                        )
             except Exception:
                 logger.exception("[dsh][orchestrator] extract enum from error failed")
+
+            # ── L3: 枚举提取全部失败 → 推断错误类型，给 LLM 明确提示 ──
+            # 避免 LLM 读不懂原始错误 JSON，不知道该改参数还是换工具
+            try:
+                if result is not None and not getattr(result, "success", True):
+                    _l3_enum = self._extract_enum_from_error(result)
+                    if not _l3_enum:
+                        _err_text = (
+                            str(getattr(result, "error", "") or "")
+                            .lower()
+                        )
+                        _hint = None
+                        if any(k in _err_text for k in (
+                            "invalid", "must be", "should be", "not a valid",
+                        )):
+                            _hint = (
+                                "⚠️ 参数值非法！错误里说参数枚举不合法——"
+                                "**换一个参数值重试**，不要重复同样的调用。"
+                            )
+                        elif any(k in _err_text for k in (
+                            "required", "missing", "缺少", "必填",
+                        )):
+                            _hint = (
+                                "⚠️ 缺少必填参数！补充必要的参数后重试。"
+                            )
+                        elif any(k in _err_text for k in (
+                            "auth", "unauthorized", "forbidden", "permission",
+                            "api key", "credential",
+                        )):
+                            _hint = (
+                                "🔐 权限/鉴权失败！这不是参数能解决的问题——"
+                                "换一个不需要鉴权的工具，或直接 done=true "
+                                "向用户说明权限受限。"
+                            )
+                        elif any(k in _err_text for k in (
+                            "timeout", "timed out", "connect", "connection",
+                        )):
+                            _hint = (
+                                "⏱️ 网络/超时错误！重试一次，或换一个同类工具。"
+                            )
+                        if _hint:
+                            state.add_history(_hint)
+            except Exception:
+                logger.exception("[dsh][orchestrator] L3 error hint failed")
 
             # 通用：检测工具级不可用（缺依赖 / 命令不存在），回填 state.unavailable_tools
             try:

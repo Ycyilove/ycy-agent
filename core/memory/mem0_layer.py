@@ -368,7 +368,29 @@ async def wait_until_ready(timeout: float = 60.0) -> bool:
 # 写入
 # ─────────────────────────────────────────────────────────────
 
-def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
+def get_user_id() -> str:
+    """跨会话的用户标识。
+
+    默认用固定值（单用户本地部署场景），可通过 MEM0_USER_ID 配置覆盖。
+    偏好类事实写入这个 user_id，实现跨会话沉淀；
+    会话事实仍用 session_id，两者隔离。
+    """
+    try:
+        cfg = _mem0_cfg()
+        uid = getattr(cfg, "MEM0_USER_ID", "") or os.getenv("MEM0_USER_ID", "")
+        if uid:
+            return str(uid)
+    except Exception:
+        pass
+    return "__default_user__"
+
+
+def _add_fact(
+    session_id: str, fact: str, fact_type: str,
+    *, user_id: Optional[str] = None,
+) -> None:
+    """写入事实。user_id 不传时用 session_id（向后兼容会话级事实）。"""
+    _uid = user_id or session_id
     if not _enabled or _memory is None:
         logger.info(
             "[mem0] _add_fact 跳过：enabled=%r memory=%r",
@@ -395,7 +417,7 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
         # 去重：同一 session 下同类型同内容只写一次
         try:
             existing = _memory.get_all(
-                filters={"user_id": session_id}, limit=200,
+                filters={"user_id": _uid}, limit=200,
             )
             for t in _iter_results(existing):
                 if t == fact:
@@ -418,9 +440,9 @@ def _add_fact(session_id: str, fact: str, fact_type: str) -> None:
         )
         _memory.add(
             [{"role": "user", "content": fact}],
-            user_id=session_id,
+            user_id=_uid,
             infer=False,
-            metadata={"fact_type": fact_type},
+            metadata={"fact_type": fact_type, "session_id": session_id},
         )
         record_add(
             session_id=session_id,
@@ -522,9 +544,11 @@ def remember_user_message(session_id: str, message: str) -> None:
             params={"text": text[:100]},
         )
         return
-    # 偏好类事实单独归类，便于后续跨会话沉淀为 user_profile
+    # 偏好类事实：既写会话维度，也沉淀到跨会话 user 维度
     fact_type = "user_profile" if intent.startswith("[偏好]") else "user_intent"
     _add_fact(session_id, intent, fact_type)
+    if fact_type == "user_profile":
+        remember_preference(session_id, intent)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -639,28 +663,121 @@ def recall_recent_facts(session_id: str, limit: int = 8) -> List[str]:
     #     [偏好]/user_profile 类高价值优先，普通意图按最近顺序，全局去重。
     import re as _re
 
+    def _norm_fact(text: str) -> str:
+        """归一化用于去重：小写、去首尾空白、压缩空白与常见标点。"""
+        t = (text or "").strip().lower()
+        t = _re.sub(r"[\s，。、；;,.!?！？\"'“”‘’]+", "", t)
+        return t
+
     paths: List[str] = []
     profiles: List[str] = []   # [偏好] 标注的高价值事实
     intents: List[str] = []
     seen = set()
 
     for t in texts:
-        if not t or t in seen:
+        if not t:
             continue
-        seen.add(t)
+        key = _norm_fact(t)
+        if not key or key in seen:
+            continue
+        seen.add(key)
         if _re.match(r"^[A-Za-z]:[\\/]|^/", t):
-            paths.append(t)
+            if len(paths) < 3:
+                paths.append(t)
         elif t.startswith("[偏好]"):
-            profiles.append(t)
+            if len(profiles) < 3:
+                profiles.append(t)
         else:
             intents.append(t)
 
-    # 偏好优先（这是真正跨会话有价值的），其次路径，最后普通意图
+    # 配额：偏好优先（跨会话价值最高）→ 路径 → 普通意图；
+    # 每类设上限，避免单一类别（尤其是路径）挤占全部召回名额。
     ordered = profiles + paths + intents
     out = ordered[:limit]
 
     record_recall(session_id=session_id, limit=limit, results=out)
     return out
+
+
+# ─────────────────────────────────────────────────────────────
+# 跨会话偏好（user_id 维度）
+# ─────────────────────────────────────────────────────────────
+
+def remember_preference(session_id: str, preference: str) -> bool:
+    """沉淀一条跨会话的用户偏好/约束。
+
+    与会话事实隔离：写入 get_user_id() 维度，跨会话可见。
+    典型来源：用户说"我习惯用英文""以后不要生成 PDF""默认用中文回答"。
+    """
+    if not _enabled or _memory is None or not preference:
+        record_skip(
+            reason="remember_preference_skipped", tool_name=None,
+            params={"enabled": _enabled, "has_memory": _memory is not None},
+        )
+        return False
+    text = str(preference).strip()
+    if not text or len(text) > 500:
+        return False
+    # 统一加前缀，召回时易区分
+    if not text.startswith("[偏好]"):
+        text = f"[偏好] {text}"
+    _add_fact(session_id, text, "user_profile", user_id=get_user_id())
+    return True
+
+
+def recall_preferences(limit: int = 10) -> List[str]:
+    """召回跨会话的用户偏好（不依赖 session_id）。"""
+    if not _enabled or _memory is None:
+        return []
+    uid = get_user_id()
+    out: List[str] = []
+    try:
+        if hasattr(_memory, "get_all"):
+            try:
+                hits = _memory.get_all(filters={"user_id": uid}, limit=limit * 3)
+            except TypeError:
+                hits = _memory.get_all(user_id=uid, limit=limit * 3)
+        else:
+            hits = _memory.search(query="preference", user_id=uid, limit=limit * 3)
+        seen = set()
+        for t in _iter_results(hits):
+            if not t:
+                continue
+            # 归一化去重：避免 "记得用中文" 与 "记得用中文。" 重复注入
+            key = re.sub(
+                r"[\s，。、；;,.!?！？\"'“”‘’]+", "", t.strip().lower()
+            )
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if t.startswith("[偏好]"):
+                out.append(t)
+            if len(out) >= limit:
+                break
+    except Exception:
+        logger.exception("[mem0] recall_preferences 失败")
+    return out
+
+
+def clear_preferences() -> int:
+    """清空跨会话偏好（用户主动要求遗忘时调用）。
+
+    注意：mem0 当前 API 无按内容单条删除，此处退化为删除该 user 的全部事实，
+    返回受影响条数。若需精细删除，需升级 mem0 或改用带 metadata 过滤的存储。
+    """
+    if not _enabled or _memory is None:
+        return 0
+    uid = get_user_id()
+    try:
+        hits = _memory.get_all(filters={"user_id": uid}, limit=1000)
+        count = len(_iter_results(hits))
+        _memory.delete_all(user_id=uid)
+        logger.warning("[mem0] 已清空 user=%s 的全部 %d 条事实", uid, count)
+        return count
+    except Exception:
+        logger.exception("[mem0] clear_preferences failed")
+        return 0
+
 
 def shutdown() -> None:
     """显式关闭 mem0 的 Qdrant 客户端，避免 __del__ 在解释器关闭时崩。

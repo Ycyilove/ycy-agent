@@ -1,4 +1,4 @@
-"""上下文预算 + 工具结果读取。
+﻿"""上下文预算 + 工具结果读取。
 
 合并自：
     - test_context_exceeded.py
@@ -120,6 +120,23 @@ class TestContextExceeded:
         llm = self._make_llm_with_side_effect(ValueError("network error"))
         with pytest.raises(ValueError):
             llm.generate([{"role": "user", "content": "x"}], mode="quick")
+
+    def test_stream_generate_raises_context_exceeded(self):
+        """2026-12-09：流式生成不再吞异常输出文本，必须抛出以便 answer 压缩重试。"""
+        llm = ModelScopeLLM()
+        llm.use_local = False
+        fake = MagicMock()
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("This model's maximum context length is 8192 tokens")
+
+        fake.stream.side_effect = _boom
+        llm.llm = fake
+
+        with pytest.raises(ContextLengthExceeded):
+            list(llm.stream_generate(
+                [{"role": "user", "content": "x"}], mode="deep",
+            ))
 
 
 # ═════════════════════════════════════════════════════════════
@@ -339,3 +356,46 @@ class TestToolResultReader:
         assert r["success"] is True
         assert r["chunk_index"] == 1
         assert r["returned"] == 2
+
+
+# ═════════════════════════════════════════════════════════════
+# 4. 知识库结果进 answer 上下文（回归：chunks 曾被白名单过滤只剩 resources=[]）
+# ═════════════════════════════════════════════════════════════
+
+class TestKnowledgeContextFormat:
+    def test_chunks_content_preserved_not_filtered(self):
+        from core.task.service import AgentTaskService
+
+        payload = {
+            "query": "恐怖规则怪谈剧本",
+            "mode": "auto",
+            "chunks": [
+                {"filename": "horror_rules_story.txt",
+                 "text": "凌晨3:00-3:30期间必须关闭店门，不要回应敲门", "resources": []},
+                {"filename": "horror_rules_story.txt",
+                 "text": "收银机现金永远不能超过500元", "resources": []},
+            ],
+            "resources": [],
+            "warnings": [{"type": "chunks_without_resources",
+                          "message": "命中 chunk 但没有关联资源"}],
+        }
+
+        text = AgentTaskService._format_knowledge_for_context(payload)
+        assert text is not None
+        assert "关闭店门" in text          # 正文必须出现
+        assert "收银机现金" in text
+        assert "resources" in text          # 有 schema 澄清说明
+        assert "不代表无内容" in text or "不要据此判定" in text
+
+    def test_non_knowledge_payload_returns_none(self):
+        from core.task.service import AgentTaskService
+        assert AgentTaskService._format_knowledge_for_context({"content": "x"}) is None
+        assert AgentTaskService._format_knowledge_for_context("plain") is None
+
+    def test_empty_chunks_still_explains(self):
+        from core.task.service import AgentTaskService
+        text = AgentTaskService._format_knowledge_for_context(
+            {"chunks": [], "resources": []}
+        )
+        assert text is not None
+        assert "不代表无内容" in text

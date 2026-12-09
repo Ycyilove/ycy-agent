@@ -91,6 +91,10 @@ from .tools_def.system import (  # noqa: E402,F401
 from .tools_def.desktop import (  # noqa: E402,F401
     get_clipboard, set_clipboard, send_notification,
 )
+from .tools_def.shell import run_command  # noqa: E402,F401  generic 兜底工具
+from .tools_def.memory_tools import (  # noqa: E402,F401
+    remember_preference, recall_preferences_tool, clear_preferences_tool,
+)
 from .tools_def.tool_result_reader import read_tool_result  # noqa: E402,F401
 from . import mcp_discovery  # noqa: E402,F401
 from tools.skills.loader import reload_skills as _reload_skills  # noqa: E402
@@ -143,5 +147,7 @@ __all__ = [
     # C 端系统 / 桌面工具
     'list_processes', 'find_process', 'kill_process', 'launch_app', 'get_system_info',
     'get_clipboard', 'set_clipboard', 'send_notification',
+    'run_command',
+    'remember_preference', 'recall_preferences_tool', 'clear_preferences_tool',
     'load_all_tools',
 ]

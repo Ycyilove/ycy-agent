@@ -19,16 +19,24 @@ def _cfg():
             "core.ports.config 未注入，bootstrap/startup 未执行"
         )
     return cfg
+
+
+def _read_number(cfg, name: str, default, cast):
+    """从配置读数值；缺失/非法（含测试用 Mock 属性）时返回默认值。"""
+    try:
+        value = getattr(cfg, name, None)
+        if value is None:
+            return default
+        return cast(value)
+    except (TypeError, ValueError):
+        return default
 from .local_model import get_local_model_service, ModelSource
 
 import logging
 logger = logging.getLogger(__name__)
 
-class ContextLengthExceeded(RuntimeError):
-    """prompt 超出模型 context 上限。
-
-    由 provider 层抛，上层（_decide / _fill_params）catch 后降级重试。
-    """
+# 统一异常定义在 core.ports（2026-12-09），此处 re-export 保持旧 import 兼容。
+from core.ports import ContextLengthExceeded
 
 
 class ModelScopeLLM:
@@ -44,18 +52,24 @@ class ModelScopeLLM:
     QUICK_RESPONSE_PROMPT = '你是一个高效的AI助手，请直接、简洁地回答用户问题，不要过度思考，快速给出答案。'
     DEEP_THINKING_PROMPT = '你是一个善于深度思考的AI助手，请仔细分析问题，一步步推理，先给出思考过程，再给出最终答案。请用"思考："开头来展示你的思考过程，然后用"答案："来给出最终结论。'
 
-    def __init__(self, model: Optional[str] = None, temperature: float = 0.7, max_tokens: int = 2048):
+    def __init__(self, model: Optional[str] = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None):
+        cfg = _cfg()
         if model is None:
-            model = _cfg().DEFAULT_MODEL
+            model = cfg.DEFAULT_MODEL
+        # 2026-12-09：生成参数不再硬编码，统一从配置读（缺省值保持兼容）
+        if temperature is None:
+            temperature = _read_number(cfg, "LLM_TEMPERATURE", 0.7, float)
+        if max_tokens is None:
+            max_tokens = _read_number(cfg, "LLM_MAX_TOKENS", 4096, int)
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.use_local = _cfg().MODEL_SOURCE == ModelSource.LOCAL
+        self.use_local = cfg.MODEL_SOURCE == ModelSource.LOCAL
         self.llm = None          # 延迟到首次使用
         self.local_service = None
 
         if self.use_local:
-            self.local_service = get_local_model_service(_cfg().LOCAL_MODEL_CONFIG)
+            self.local_service = get_local_model_service(cfg.LOCAL_MODEL_CONFIG)
 
     def _ensure_llm(self):
         """确保 self.llm 已初始化。
@@ -142,11 +156,12 @@ class ModelScopeLLM:
                 or "reduce the length" in err
                 or "prompt is too long" in err
             ):
-                yield (
-                    f"data: {json.dumps({'text': 'prompt 超模型 context 上限，请缩短任务或减少历史', 'error': True}, ensure_ascii=False)}\n\n"
-                )
-            else:
-                yield f"data: {json.dumps({'text': f'生成响应时发生错误: {error}', 'error': True}, ensure_ascii=False)}\n\n"
+                # 2026-12-09：不再吞掉异常输出错误文本。
+                # 抛出后由 answer_stream 捕获 → Governor 压缩 → 重试一次。
+                raise ContextLengthExceeded(
+                    f"stream prompt 超模型 context 上限：{str(error)[:200]}"
+                ) from error
+            yield f"data: {json.dumps({'text': f'生成响应时发生错误: {error}', 'error': True}, ensure_ascii=False)}\n\n"
         # 不在 finally 里 yield（close() 时抛 RuntimeError）
         yield 'data: [DONE]\n\n'
 

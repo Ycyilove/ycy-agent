@@ -23,7 +23,8 @@ from infra.debug_log.llm import dump_llm_call
 
 from .prompt import ORCHESTRATOR_PROMPT
 from .state import OrchestratorState, params_key
-from .helpers import _build_structured_history
+from .helpers import _build_structured_history, estimate_tokens
+from .context_governor import render_feedback_pins
 from tools.semantics import get_intent_tags
 from .task_types import TaskType
 from core.llm.provider import ContextLengthExceeded
@@ -43,11 +44,11 @@ class OrchestratorStep:
 
 
 def _extract_instruction(goal: str, max_len: int = 5000) -> str:
-    """从 goal 里抽"指令部分"，剥离引用内容 + 分段取有意图标签的段。
+    """从 goal 里抽"指令部分"，剥离引用内容 + 加权拼接段落。
 
-    目的：goal 里的"无关关键词"（"另外提 Excel、Word、MySQL、Python..."）
-    会稀释 embedding shortlist 的语义（"生成 PPT" 的 cosine 被稀释）。
-    只对 shortlist.encode 用 instruction，classify_intent / scene 判定仍用原 goal。
+    P2-6: 不过滤无标签段落，而是给每个段落加权拼接。
+    有意图标签的段落权重 1.0（前面），无标签的权重 0.5（后面）。
+    目的：多意图 goal 里，第二个意图的段落即使没打到标签也能进 embedding。
     """
     if not goal:
         return ""
@@ -59,7 +60,8 @@ def _extract_instruction(goal: str, max_len: int = 5000) -> str:
 
     stripped = _strip_quoted_content(goal)
     segs = _split_goal_segments(stripped, max_seg_len=200)
-    parts = []
+    tagged = []   # 有意图标签的段落（权重 1.0，优先）
+    untagged = [] # 无标签段落（权重 0.5，补充）
     for seg, _s, _e in segs:
         if not seg:
             continue
@@ -68,8 +70,13 @@ def _extract_instruction(goal: str, max_len: int = 5000) -> str:
         except Exception:
             it = None
         if it is not None and getattr(it, "tags", None):
-            parts.append(seg)
-    out = " ".join(parts) if parts else stripped[:2000]
+            tagged.append(seg)
+        else:
+            untagged.append(seg)
+
+    # 加权拼接：有标签的在前，无标签的在后
+    out_parts = tagged + untagged
+    out = " ".join(out_parts) if out_parts else stripped[:2000]
     return out[:max_len]
 
 
@@ -262,8 +269,9 @@ class DecisionMixin:
                 if req_op is not None or req_fmt is not None:
                     return name
 
-        # 4. 编辑距离 ≤ 2 兜底（只对短名）
-        if len(requested) <= 20:
+        # 4. 编辑距离兜底（P3-9: 加双重约束，避免误配到无关工具）
+        # 条件：长度 ≥ 8 + 同时满足 operation + format 同义词匹配
+        if len(requested) >= 8:
             def _edit_distance(a: str, b: str) -> int:
                 if len(a) < len(b):
                     return _edit_distance(b, a)
@@ -281,16 +289,29 @@ class DecisionMixin:
                     prev = cur
                 return prev[-1]
 
+                # P3-9: 只有同时 operation + format 都匹配才启用编辑距离
+                _req_op, _req_fmt = _split_name(requested) or (None, None)
+                if _req_op is None and _req_fmt is None:
+                    return None
+
             for name in available:
                 base = name.rsplit("__", 1)[-1]
                 if _edit_distance(requested, base) <= 2:
-                    return name
+                    # P3-9: 双重约束——必须同时 operation + format 同义词匹配
+                    _cand = _split_name(base)
+                    if _cand is not None:
+                        _cand_op, _cand_fmt = _cand
+                        if (_req_op is None or _req_op == _cand_op) and (
+                            _req_fmt is None or _req_fmt == _cand_fmt
+                        ):
+                            return name
 
         return None
-    def _select_shortlist(self, goal: str, tools: Dict[str, Any]) -> Dict[str, Any]:
+    def _select_shortlist(self, goal: str, tools: Dict[str, Any], state: Any = None) -> Dict[str, Any]:
         """工具筛选只做两段：场景过滤 + embedding shortlist。
 
         决策权交给 LLM prompt，不再有多层兜底。
+        P2-8: 增加可选 state 参数，用于读取 _recent_insufficient 降权
         """
         picked: Dict[str, Any] = {}
 
@@ -314,6 +335,12 @@ class DecisionMixin:
             logger.exception("[dsh][orchestrator] _scene_blocklist failed")
             _scene_block = set()
         _weight_overrides = {n: 0.5 for n in _scene_block}
+
+        # P2-8: 最近成功但 assess 不达标工具降权 0.6
+        if state is not None:
+            _insuff = getattr(state, "_recent_insufficient", None) or []
+            for _n in _insuff:
+                _weight_overrides[_n] = min(_weight_overrides.get(_n, 1.0), 0.6)
 
         # 闲聊：不召回任何工具
         try:
@@ -348,6 +375,11 @@ class DecisionMixin:
                         try:
                             sub = sl.shortlist(instruction, builtin_tools, top_k=_dynamic_k, weight_overrides=_weight_overrides)
                         except TypeError:
+                            # 兼容旧 shortlister 签名；但必须留痕，避免调优参数再次被静默丢弃
+                            logger.warning(
+                                "[dsh][orchestrator] shortlister 不接受 top_k/"
+                                "weight_overrides（旧签名），本轮降级为默认参数"
+                            )
                             sub = sl.shortlist(instruction, builtin_tools)
                         if sub:
                             picked.update(sub)
@@ -366,6 +398,10 @@ class DecisionMixin:
                     try:
                         sub = sl.shortlist(instruction, mcp_tools, top_k=_dynamic_k, weight_overrides=_weight_overrides)
                     except TypeError:
+                        logger.warning(
+                            "[dsh][orchestrator] shortlister 不接受 top_k/"
+                            "weight_overrides（旧签名），MCP 侧降级为默认参数"
+                        )
                         sub = sl.shortlist(instruction, mcp_tools)
                     if sub:
                         picked.update(sub)
@@ -431,6 +467,7 @@ class DecisionMixin:
             ORCHESTRATOR_PROMPT
             .replace("{goal}", goal)
             .replace("{max_steps}", str(self._max_steps))
+            .replace("{current_date}", datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z"))
         )
 
         if not has_discovery:
@@ -464,20 +501,166 @@ class DecisionMixin:
 
         if not history_text:
             history_text = "(尚无步骤)"
-        elif remaining <= 0:
-            history_text = (
-                "...(早期历史已省略)\n" + history_text[-500:]
+        else:
+            # history 只占用配置比例（LLM_HISTORY_BUDGET_RATIO），避免挤占其他区块
+            _hist_allow = max(
+                500,
+                int(
+                    budget
+                    * float(getattr(self, "_history_budget_ratio", 0.4))
+                ),
             )
-        elif len(history_text) > remaining:
-            history_text = (
-                "...(早期历史已省略)\n" + history_text[-remaining:]
-            )
+            _hist_allow = min(_hist_allow, max(500, remaining))
+            if remaining <= 0:
+                history_text = (
+                    "...(早期历史已省略)\n" + history_text[-500:]
+                )
+            elif len(history_text) > _hist_allow:
+                history_text = (
+                    "...(早期历史已省略)\n" + history_text[-_hist_allow:]
+                )
 
-        return conversation_block + (
+        prompt = conversation_block + (
             skeleton
             .replace("{tool_directory}", tool_dir)
             .replace("{history}", history_text)
         )
+
+        # ── token 硬预算护栏（2026-12-09）──
+        # 字符预算对中文只是粗略估计；这里再用 token 估算兜底，
+        # 超出时优先压缩 history，其次压缩工具目录，避免撑爆小 context 模型。
+        budget_tokens = getattr(self, "_prompt_budget_tokens", 8000)
+        try:
+            if estimate_tokens(prompt) > budget_tokens:
+                over = estimate_tokens(prompt) - budget_tokens
+                cut_chars = int(over * 1.5) + 200
+                if len(history_text) > cut_chars + 80:
+                    history_text = (
+                        "...(早期历史已按 token 预算省略)\n"
+                        + history_text[cut_chars:]
+                    )
+                    prompt = conversation_block + (
+                        skeleton
+                        .replace("{tool_directory}", tool_dir)
+                        .replace("{history}", history_text)
+                    )
+                if estimate_tokens(prompt) > budget_tokens and len(tool_dir) > 400:
+                    tool_dir = (
+                        tool_dir[: max(400, len(tool_dir) // 2)]
+                        + "\n...(工具列表已按 token 预算截断)"
+                    )
+                    prompt = conversation_block + (
+                        skeleton
+                        .replace("{tool_directory}", tool_dir)
+                        .replace("{history}", history_text)
+                    )
+                    logger.warning(
+                        "[dsh][orchestrator] prompt over token budget (%d > %d), "
+                        "tool directory truncated",
+                        estimate_tokens(prompt), budget_tokens,
+                    )
+        except Exception:
+            logger.exception("[dsh][orchestrator] token budget guard failed")
+
+        return prompt
+
+    def _build_compressed_history(self, state: Any) -> str:
+        """用结构化信息重建历史（L1，零 LLM 成本）。
+
+        组成：反馈固定位（不可丢） + 工作台账 + 最近 N 步原文。
+        最终再用 ContextGovernor 压进 L1 预算，保证重建结果本身不会超限。
+        """
+        keep = max(1, int(getattr(self, "_compact_keep_recent", 5)))
+        pins = ""
+        ledger_text = ""
+        try:
+            pins = render_feedback_pins(state)
+        except Exception:
+            logger.exception("[dsh][orchestrator] render feedback pins failed")
+        try:
+            ledger_text = state.ledger.render(goal=getattr(state, "goal", ""))
+        except Exception:
+            logger.exception("[dsh][orchestrator] render ledger failed")
+        recent = list(getattr(state, "history", []) or [])[-keep:]
+        recent_text = (
+            "## 最近步骤（原文）\n" + "\n".join(recent)
+            if recent else "(尚无步骤)"
+        )
+
+        # 用 Governor 统一压预算：pins 固定，其余按占比分配
+        try:
+            from .context_governor import ContextGovernor, Section
+            gov = ContextGovernor(
+                context_window=int(getattr(self, "_context_window", 32768)),
+                reserve_output=0,
+                safety=1.0,
+            )
+            budget = max(
+                600,
+                int(
+                    float(getattr(self, "_compact_trigger_ratio", 0.8))
+                    * int(getattr(self, "_prompt_budget_tokens", 8000))
+                ),
+            )
+            fit = gov.fit(
+                [
+                    Section("pins", pins, priority=0),
+                    Section("ledger", ledger_text, priority=1),
+                    Section("recent", recent_text, priority=2, keep_tail=True),
+                ],
+                budget=budget,
+            )
+            parts = [
+                fit.get("pins"), fit.get("ledger"), fit.get("recent"),
+            ]
+            return "\n\n".join(p for p in parts if p)
+        except Exception:
+            logger.exception("[dsh][orchestrator] governor fit failed")
+            parts = [pins, ledger_text, recent_text]
+            return "\n\n".join(p for p in parts if p)
+
+    async def _summarize_history(self, state: Any) -> Optional[str]:
+        """L2：对早期历史做一次性 LLM 摘要（结果缓存到 state.history_summary）。"""
+        if not bool(getattr(self, "_summary_enabled", True)):
+            return None
+        cached = getattr(state, "history_summary", None)
+        if cached:
+            return cached
+        history = list(getattr(state, "history", []) or [])
+        old = history[:-3]
+        if len(old) < 4:
+            return None
+        text = "\n".join(old)[-10000:]
+        prompt = (
+            "请把下面的 Agent 执行历史压缩成 5-8 条要点。必须保留：\n"
+            "① 失败的步骤与原因；② 已产出的文件路径；"
+            "③ 尚未完成的目标；④ 用户约束。\n"
+            "只输出要点列表，不要解释。\n\n历史：\n"
+            + text
+        )
+        try:
+            resp = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._llm_provider().generate,
+                    [{"role": "user", "content": prompt}],
+                    mode="quick",
+                    timeout=60.0,
+                ),
+                timeout=70.0,
+            )
+            summary = (resp or "").strip()[:1500]
+            if summary:
+                state.history_summary = summary
+                logger.info(
+                    "[dsh][orchestrator] L2 history summary generated (%d chars)",
+                    len(summary),
+                )
+                return summary
+        except Exception:
+            logger.exception(
+                "[dsh][orchestrator] L2 summary failed, fallback to L1"
+            )
+        return None
 
     async def _decide(
         self,
@@ -494,7 +677,7 @@ class DecisionMixin:
                 "using full tools (%d)", len(shortlist),
             )
         else:
-            shortlist = self._select_shortlist(goal, tools)
+            shortlist = self._select_shortlist(goal, tools, state=state)
 
         recent = getattr(state, "recent_discovered_tools", set()) or set()
         if recent:
@@ -562,6 +745,47 @@ class DecisionMixin:
                 f"内容：\n```\n{content}\n```\n"
             )
 
+        # P1-4: 如果上一步是 fallback（LLM 超时）选的工具，主动警告 LLM 重新审视
+        _fallback_tool = getattr(state, "_fallback_applied", None)
+        if _fallback_tool:
+            history_text += (
+                f"\n\n## ⚠️ 重要提醒\n"
+                f"上一步是 LLM 调用超时时由**规则降级**选的工具 `{_fallback_tool}`"
+                f"（可能不准确）。\n"
+                f"**请重新审视当前工具目录**，不要盲目沿用降级选择。\n"
+            )
+            # 已消费，清除标记
+            state._fallback_applied = None
+
+        # ── L1 压缩：history token 超阈值 → 用结构化工作记忆重建 ──
+        # 触发条件：history 超过 prompt 预算的 *_compact_trigger_ratio。
+        # 重建内容 = 反馈固定位 + 台账 + 最近 N 步，确保失败原因/产物不丢。
+        try:
+            _trigger = int(
+                float(getattr(self, "_compact_trigger_ratio", 0.8))
+                * int(getattr(self, "_prompt_budget_tokens", 8000))
+            )
+            if estimate_tokens(history_text) > _trigger:
+                _compressed = self._build_compressed_history(state)
+                if getattr(state, "history_summary", None):
+                    _compressed += (
+                        f"\n\n## 早期历史摘要（L2，仅供参考）\n"
+                        f"{state.history_summary}"
+                    )
+                if estimate_tokens(_compressed) < estimate_tokens(history_text):
+                    logger.info(
+                        "[dsh][orchestrator] L1 compaction applied: "
+                        "history %d → %d tokens",
+                        estimate_tokens(history_text),
+                        estimate_tokens(_compressed),
+                    )
+                    history_text = _compressed
+                    state._compression_note = (
+                        f"L1 历史折叠（{estimate_tokens(_compressed)} tokens）"
+                    )
+        except Exception:
+            logger.exception("[dsh][orchestrator] L1 compaction failed")
+
         # 改进 6：goal 截断到 5000 字符（10 万字符 goal 不进 prompt）
         _goal_for_prompt = (goal or "")[:5000]
         if goal and len(goal) > 5000:
@@ -615,12 +839,26 @@ class DecisionMixin:
                 kind="decide", prompt=prompt, response=None,
                 duration_ms=duration_ms, error=f"context_exceeded: {exc}",
             )
+            # ── 溢出恢复：L2 摘要 → L1 重建（不再清空历史）──
+            summary = await self._summarize_history(state)
+            overflow_history = self._build_compressed_history(state)
+            if summary:
+                overflow_history += (
+                    f"\n\n## 早期历史摘要（L2，LLM 生成）\n{summary}"
+                )
             fallback_prompt = (
                 ORCHESTRATOR_PROMPT
-                .replace("{tool_directory}", self._format_tool_directory(shortlist))
-                .replace("{history}", "(已省略，因上下文超限)")
-                .replace("{goal}", goal)
+                .replace(
+                    "{tool_directory}",
+                    self._format_tool_directory(shortlist, compact=True),
+                )
+                .replace("{history}", overflow_history)
+                .replace("{goal}", (goal or "")[:5000])
                 .replace("{max_steps}", str(self._max_steps))
+                .replace(
+                    "{current_date}",
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                )
             )
             try:
                 response = await asyncio.wait_for(
@@ -668,7 +906,11 @@ class DecisionMixin:
                 extra={"tools_in_prompt": list(shortlist.keys())},
             )
             # ── 降级：用规则选工具（不返回 None）──
-            return self._fallback_decide(goal, tools, state)
+            step = self._fallback_decide(goal, tools, state)
+            # P1-4: 标记 fallback 选的工具，供下一轮 _decide prompt 加警告
+            if step and step.tool_name and state is not None:
+                state._fallback_applied = step.tool_name
+            return step
         except asyncio.CancelledError:
             logger.warning("[dsh][orchestrator] _decide cancelled")
             raise

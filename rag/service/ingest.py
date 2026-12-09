@@ -51,16 +51,63 @@ class IngestService:
             with os.fdopen(fd, "wb") as f:
                 f.write(file_content)
 
-            # ── 2. Docling 解析 + 切块 ──
-            from .docling_parser import DoclingParser
-            parser = DoclingParser()
-            docling_chunks = parser.parse_to_chunks(tmp_path)
+            # ── 2. 按扩展名选择解析策略 ──
+            ext = os.path.splitext(filename)[1].lower()
+            if ext == ".pdf":
+                # ── PDF：Docling 解析 + 层级切块 ──
+                from rag.docling_parser import DoclingParser
+                parser = DoclingParser()
+                docling_chunks = parser.parse_to_chunks(tmp_path)
+            elif ext in (".txt", ".docx", ".md", ".json", ".xml", ".csv"):
+                # ── 文本类：DocumentParserFactory 拿纯文本 + TextChunker 切块 ──
+                from rag.document_parser import DocumentParserFactory
+                from rag.text_chunker import TextChunker
+
+                plain_text = DocumentParserFactory.parse_file(file_content, filename)
+                if not plain_text.strip():
+                    return {'status': 'error', 'message': f'{ext} 文件解析后为空'}
+
+                chunker = TextChunker(chunk_size=500, overlap=100)
+                text_chunks = chunker.chunk_text(plain_text)
+
+                # 包装成 Docling chunk 兼容结构（带 .meta.headings / .meta.page_numbers）
+                class _Meta:
+                    def __init__(self):
+                        self.headings = []
+                        self.heading_levels = []
+                        self.page_numbers = []
+                        self.doc_items = []
+
+                class _Chunk:
+                    def __init__(self, text):
+                        self.text = text
+                        self.meta = _Meta()
+
+                class _SimpleParser:
+                    """DoclingParser 最小替身：只提供 last_document / get_enriched_text。"""
+                    def __init__(self):
+                        self.last_document = None
+                    def get_enriched_text(self, chunk) -> str:
+                        return chunk.text
+
+                parser = _SimpleParser()
+                docling_chunks = [_Chunk(t) for t in text_chunks]
+                logger.info(
+                    "[dsh][rag] %s 文件切块: %d 个 chunk (TextChunker)",
+                    ext, len(docling_chunks),
+                )
+            else:
+                return {
+                    'status': 'error',
+                    'message': f'不支持的文件格式: {ext}，支持: .pdf / .txt / .docx / .md / .json / .xml / .csv',
+                }
+
             if not docling_chunks:
-                return {'status': 'error', 'message': 'Docling 解析后无 chunk'}
+                return {'status': 'error', 'message': f'{ext} 解析后无 chunk'}
 
             # ── 2.1 统一层级纠正（无论底层走 Docling 还是 FastPath） ──
             try:
-                from .structure.corrector import HierarchyCorrector
+                from rag.structure.corrector import HierarchyCorrector
                 corrector = HierarchyCorrector()
                 docling_chunks = corrector.correct_chunks(docling_chunks)
             except Exception:
@@ -91,7 +138,7 @@ class IngestService:
                     RAG_CONTEXTUAL_MIN_CHARS,
                 )
                 if RAG_CONTEXTUAL_ENABLED:
-                    from .contextualizer import ChunkContextualizer
+                    from rag.contextualizer import ChunkContextualizer
 
                     ctx_inputs = []
                     for dc in docling_chunks:
@@ -183,8 +230,8 @@ class IngestService:
             # pypdf 没提出图，但 Docling 有 pictures → 补提
             if not resources and parser.last_document is not None:
                 try:
-                    from .docling_parser import extract_pictures_from_doc
-                    from .resources import ResourceRecord
+                    from rag.docling_parser import extract_pictures_from_doc
+                    from rag.resources import ResourceRecord
                     import hashlib, uuid as _uuid
 
                     docling_resources = extract_pictures_from_doc(

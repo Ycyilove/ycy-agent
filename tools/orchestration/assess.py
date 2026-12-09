@@ -75,14 +75,17 @@ class AssessMixin:
         return None
 
     _VERIFY_PATTERN = (
-        r"(测试|tests?|验证|确保.{0,8}通过|make.{0,8}pass|run.{0,8}test|"
+        r"(测试|tests?\b|验证|确保.{0,8}通过|make.{0,8}pass|run.{0,8}test|"
         r"检查.{0,8}(通过|内容|包含|是否|结果)|"
         r"确认.{0,8}(返回|成功|通过|不报错|入库|存在|结果)|"
         r"启动.{0,8}确认|查询.{0,8}确认|"
         r"npm\s+test|jest|vitest|mocha|"
-        r"verify|validate|confirm|check.{0,8}(pass|success|200|ok)|"
-        r"查一下|查询一下|搜一下|最新状态|最新情况|当前状态)"
+        r"verify|validate|confirm|check.{0,8}(pass|success|200|ok))"
     )
+    # 说明（2026-12-09）：移除 "查一下|查询一下|搜一下|最新状态|最新情况|当前状态"。
+    # 这些是"信息查询"语义，属于 fetch/query，不是"验证执行结果"。
+    # 原规则会把"查一下今天天气/最新状态"误判为必须验证，
+    # 导致 audit/validate_done 在错误方向上反复拦截 done。
 
 
     async def _collect_verification(

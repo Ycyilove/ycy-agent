@@ -225,12 +225,14 @@ class DockerBackend:
                         f"Docker 镜像 {self.image} 拉取失败: {r.stderr[:200]}"
                     )
 
-    def _run_args(self, container_name: str) -> list:
+    def _run_args(self, container_name: str, command: Optional[List[str]] = None) -> list:
         """构造安全的 docker run 参数。
 
         容器名由调用方生成并追踪，超时可显式清理（--rm 在 CLI 被 kill 时
         可能来不及删除容器，需兜底）。
+        command: 容器内执行的命令，默认 ["python", "-"]（代码从 stdin 导入）。
         """
+        cmd = command if command is not None else ["python", "-"]
         return [
             "run", "--rm", "-i",
             "--network", self.network,
@@ -244,8 +246,7 @@ class DockerBackend:
             "--env", "PYTHONUNBUFFERED=1",
             "--name", container_name,
             self.image,
-            "python", "-",
-        ]
+        ] + cmd
 
     def execute(self, code: str, timeout: int = 10) -> Dict[str, Any]:
         """在临时容器中执行代码，返回与 ExecutionResult 对齐的 dict。
@@ -300,6 +301,50 @@ class DockerBackend:
             "error": None if r.returncode == 0 else f"代码执行失败（退出码 {r.returncode}）",
             "container": container_name,
         }
+
+    def execute_command(
+        self, cmd: List[str], timeout: int = 10,
+    ) -> Dict[str, Any]:
+        """在隔离容器中执行一条命令（非 Python 代码）。
+
+        与 execute() 共享全部安全参数（网络隔离/只读/资源限制/非 root），
+        差别只是容器内命令由调用方指定（如 ["ls", "-la", "/tmp"]）。
+        """
+        start = time.time()
+        real_timeout = max(timeout + _cfg_attr("DOCKER_TIMEOUT", 30), timeout)
+        container_name = f"agent-sandbox-{uuid.uuid4().hex[:12]}"
+        try:
+            args = ["docker"] + self._run_args(container_name, command=cmd)
+            r = subprocess.run(
+                args, capture_output=True, timeout=real_timeout,
+            )
+            output = r.stdout.decode("utf-8", errors="replace")
+            stderr = r.stderr.decode("utf-8", errors="replace")
+            if stderr:
+                output += "\n[stderr]: " + stderr
+            return {
+                "success": r.returncode == 0,
+                "output": output.strip() or "命令执行完成（无输出）",
+                "error": None if r.returncode == 0 else f"命令退出码 {r.returncode}",
+                "execution_time": time.time() - start,
+                "container": container_name,
+            }
+        except subprocess.TimeoutExpired:
+            self._cleanup_leftovers()
+            return {
+                "success": False,
+                "output": "",
+                "error": f"命令执行超时（{real_timeout}s，含容器启动）",
+                "execution_time": time.time() - start,
+            }
+        except Exception as exc:
+            logger.exception("[sandbox] Docker 命令执行失败")
+            return {
+                "success": False,
+                "output": "",
+                "error": f"Docker 命令执行异常: {type(exc).__name__}: {exc}",
+                "execution_time": time.time() - start,
+            }
 
     def _cleanup_leftovers(self) -> None:
         """清理本后端创建的残留容器（超时兜底）。

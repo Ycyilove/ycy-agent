@@ -68,6 +68,15 @@ from .assess import AssessMixin
 from .run import RunMixin
 
 
+def _env_frozenset(name: str, default: frozenset) -> frozenset:
+    """环境变量覆盖（逗号分隔）。用于把环境相关的硬编码移出代码。"""
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    items = {x.strip() for x in raw.split(",") if x.strip()}
+    return frozenset(items) if items else default
+
+
 class AgentOrchestrator(DecisionMixin, FillParamsMixin, AssessMixin, RunMixin):
     _MCP_DISCOVERY_TOOLS = frozenset({"search_and_connect_mcp"})
 
@@ -85,14 +94,15 @@ class AgentOrchestrator(DecisionMixin, FillParamsMixin, AssessMixin, RunMixin):
     }
 
     # 当前运行环境不可用的工具（Windows 裸机缺 WeasyPrint → render_document 不可用）
-    _UNAVAILABLE_TOOLS = frozenset({
-        "mcp__office-worker__render_document",
-        "mcp__office-worker__pdf_ocr",
-        "mcp__office-worker__create_book",
-    })
-
-    # 静态配置的 MCP server
-    _STATIC_MCP_SERVERS = frozenset({"tavily", "fetch"})
+    # 可通过 ORCH_UNAVAILABLE_TOOLS="a,b" 覆盖，避免换机器/换部署时改代码。
+    _UNAVAILABLE_TOOLS = _env_frozenset(
+        "ORCH_UNAVAILABLE_TOOLS",
+        frozenset({
+            "mcp__office-worker__render_document",
+            "mcp__office-worker__pdf_ocr",
+            "mcp__office-worker__create_book",
+        }),
+    )
 
     # 单步工具结果进 state.history 的字符上限
     _HISTORY_LIMITS = {
@@ -132,21 +142,32 @@ class AgentOrchestrator(DecisionMixin, FillParamsMixin, AssessMixin, RunMixin):
         try:
             from backend.config import (
                 LLM_PROMPT_BUDGET_CHARS,
+                LLM_PROMPT_BUDGET_TOKENS,
                 LLM_HISTORY_BUDGET_RATIO,
                 LLM_HISTORY_ENTRY_CHARS,
                 LLM_COMPACT_TRIGGER_RATIO,
                 LLM_COMPACT_KEEP_RECENT,
+                LLM_CONTEXT_WINDOW,
+                LLM_SUMMARY_ENABLED,
             )
             self._prompt_budget_chars = LLM_PROMPT_BUDGET_CHARS
+            self._prompt_budget_tokens = LLM_PROMPT_BUDGET_TOKENS
             self._history_budget_ratio = LLM_HISTORY_BUDGET_RATIO
             self._history_entry_chars = LLM_HISTORY_ENTRY_CHARS
             self._compact_trigger_ratio = LLM_COMPACT_TRIGGER_RATIO
             self._compact_keep_recent = LLM_COMPACT_KEEP_RECENT
+            self._context_window = LLM_CONTEXT_WINDOW
+            self._summary_enabled = LLM_SUMMARY_ENABLED
+            # 单步工具结果默认字符上限（_HISTORY_LIMITS 未列出时使用）
+            self._DEFAULT_HISTORY_LIMIT = int(LLM_HISTORY_ENTRY_CHARS)
         except Exception:
             self._prompt_budget_chars = 24000
+            self._prompt_budget_tokens = 8000
             self._history_budget_ratio = 0.4
             self._history_entry_chars = 1000
             self._compact_trigger_ratio = 0.8
             self._compact_keep_recent = 5
+            self._context_window = 32768
+            self._summary_enabled = True
 
 

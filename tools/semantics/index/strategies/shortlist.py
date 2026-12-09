@@ -34,6 +34,7 @@ class ShortlistStrategy:
         top_k: int = 8,
         min_score: Optional[float] = None,
         min_keep: int = 3,
+        generic_slot: int = 2,
     ):
         self._model_name = model_name
         self._top_k = top_k
@@ -41,6 +42,8 @@ class ShortlistStrategy:
             self.DEFAULT_MIN_SCORE if min_score is None else min_score
         )
         self._min_keep = min_keep
+        # generic 工具保底席位：不与 specific 抢 top_k
+        self._generic_slot = max(0, generic_slot)
 
         self._tool_vectors: Dict[str, List[float]] = {}
         self._cache_key: Optional[str] = None
@@ -120,9 +123,18 @@ class ShortlistStrategy:
         _k = top_k if top_k is not None else self._top_k
         _w = weight_overrides or {}
 
+        # ── 分层召回：按 generality 把工具分组 ──
+        # specific 走语义相似度竞争；generic 走独立保底席位，
+        # 不参与相似度竞争（解决"边界模糊的通用工具打分低→召回不到"的结构性问题）。
+        specific: Dict[str, Any] = {}
+        generic: Dict[str, Any] = {}
+        for name, meta in tools.items():
+            gen = getattr(meta, "generality", "specific")
+            (generic if gen == "generic" else specific)[name] = meta
+
         scores: List[Tuple[str, float]] = []
         for name, vec in self._tool_vectors.items():
-            if name not in tools:
+            if name not in specific:
                 continue
             dot = 0.0
             for a, b in zip(goal_vec, vec):
@@ -133,25 +145,47 @@ class ShortlistStrategy:
 
         scores.sort(key=lambda x: -x[1])
 
-        # 1. 强相关直接保留（最多 _k 个）
+        # P2-7: 歧义度检测——根据 top1/top2 分差自适应调整 min_score
+        # 分差大（精准 goal）→ 提高阈值，减少噪声；
+        # 分差小（模糊 goal）→ 降低阈值，多保留几个候选
+        _dynamic_min_score = self._min_score
+        if len(scores) >= 2:
+            _gap = scores[0][1] - scores[1][1]
+            if _gap > 0.15:
+                # 精准 goal：top1 明显领先，提高阈值剔除噪声
+                _dynamic_min_score = min(self._min_score + 0.05, self.STRONG_SCORE - 0.05)
+            elif _gap < 0.05 and scores[0][1] < self.STRONG_SCORE:
+                # 模糊 goal：工具分数接近，降低阈值多保留
+                _dynamic_min_score = max(self._min_score - 0.08, 0.20)
+        logger.info(
+            "[shortlist] goal ambiguity: gap=%.3f, dynamic_min_score=%.3f (base=%.2f)",
+            scores[0][1] - scores[1][1] if len(scores) >= 2 else 0.0,
+            _dynamic_min_score, self._min_score,
+        )
+
+        # 1. specific：强相关直接保留（最多 _k 个）
         strong = [n for n, s in scores if s >= self.STRONG_SCORE][:_k]
 
-        # 2. 弱相关按阈值补充
+        # 2. specific：弱相关按阈值补充
         weak = [
             n for n, s in scores
-            if self._min_score <= s < self.STRONG_SCORE and n not in strong
+            if _dynamic_min_score <= s < self.STRONG_SCORE and n not in strong
         ]
-        kept = strong + weak
-        kept = kept[:_k]
+        kept = (strong + weak)[:_k]
 
-        # 3. 保底：仅当存在明确相关工具（强相关非空）但数量不足 min_keep 时，
-        #    用弱相关补齐到 min_keep；若连强相关都没有，则不保底（返回 None 让上层全量兜底）。
+        # 3. specific 保底：仅当存在明确相关工具但不足 min_keep 时用弱相关补齐；
+        #    连强相关都没有则不保底（generic 席位可能仍让结果非空）
         if strong and len(kept) < self._min_keep:
             for n, _s in scores:
                 if n not in kept and len(kept) < self._min_keep:
                     kept.append(n)
                 else:
                     break
+
+        # 4. generic 保底席位：不参与相似度竞争，独立占用名额。
+        #    用 capability_tags 做粗粒度场景过滤（命中则优先，不命中也保留少量）。
+        generic_picked = self._pick_generic(goal, generic, limit=self._generic_slot)
+        kept += [n for n in generic_picked if n not in kept]
 
         if not kept:
             logger.info(
@@ -160,13 +194,45 @@ class ShortlistStrategy:
             )
             return None
 
+        logger.info(
+            "[shortlist] kept %d (specific=%d, generic=%d) for goal=%r",
+            len(kept), len(kept) - len(generic_picked), len(generic_picked), goal[:50],
+        )
+
         if with_scores:
             score_map = dict(scores)
             return {
-                n: {"meta": tools[n], "score": round(score_map.get(n, 0.0), 4)}
+                n: (
+                    {"meta": tools[n], "score": round(score_map.get(n, 0.0), 4)}
+                    if n in score_map else
+                    {"meta": tools[n], "score": 0.0, "generic": True}
+                )
                 for n in kept if n in tools
             }
         return {n: tools[n] for n in kept if n in tools}
+
+    @staticmethod
+    def _pick_generic(
+        goal: str,
+        generic: Dict[str, Any],
+        limit: int,
+    ) -> List[str]:
+        """为 generic 工具挑选保底席位。
+
+        generic 工具不按语义打分（它的描述天然与具体 goal 相似度低）。
+        仅用 capability_tags 与 goal 做粗粒度命中：命中者优先，未命中者按注册顺序补位。
+        """
+        if not generic or limit <= 0:
+            return []
+        goal_low = (goal or "").lower()
+        hit, rest = [], []
+        for name, meta in generic.items():
+            tags = getattr(meta, "capability_tags", ()) or ()
+            if any(str(t).lower() in goal_low for t in tags):
+                hit.append(name)
+            else:
+                rest.append(name)
+        return (hit + rest)[:limit]
 
 
 _default_strategy: Optional[ShortlistStrategy] = None
