@@ -235,7 +235,7 @@ def begin_turn(
 
         _current_turn.set(ctx)
         logger.info(
-            "[dsh][llm-debug] turn started: %s / %s / %s",
+            "[dsh][llm-debug] turn started: %s / %s / %s / %s",
             sid, tid, question_dir_name, turn_dir_name,
         )
         return ctx

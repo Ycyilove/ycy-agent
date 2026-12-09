@@ -193,6 +193,16 @@ class TaskEngine:
         try:
             return await self._decider.next(ctx)
         except Exception as exc:
+            # 429 限流是可预期的外部状态，decider 已记录 warning，此处降级为
+            # 结构化 error 事件返回给用户，不再重复打完整 traceback。
+            from openai import RateLimitError
+            if isinstance(exc, RateLimitError):
+                logger.warning("[engine] decider rate-limited: %s", str(exc)[:200])
+                return {
+                    "kind": "error",
+                    "stop_reason": "rate_limited",
+                    "message": "模型服务繁忙（请求过于频繁），请稍后重试。",
+                }
             logger.exception("[engine] decider.next failed")
             return {"kind": "error", "stop_reason": "llm_failed", "message": str(exc)}
 

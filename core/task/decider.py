@@ -5,13 +5,20 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 from typing import Any, Optional
+
+from openai import RateLimitError
 
 from core.contracts import ChatMessage, RunContext, ToolCall
 from infra.debug_log.llm import dump_llm_call
 
 logger = logging.getLogger(__name__)
+
+# 429 退避预算：TPM 窗口通常是 60s，单次等待需能覆盖；总等待设上限避免长时间卡死。
+_RATE_LIMIT_MAX_SINGLE_WAIT = 65.0
+_RATE_LIMIT_MAX_TOTAL_WAIT = 120.0
 
 
 class Decider:
@@ -34,12 +41,65 @@ class Decider:
             logger.exception("[decider] tools_schema_provider failed")
             return []
 
+    @staticmethod
+    def _rate_limit_delay(exc: RateLimitError, fallback: float) -> float:
+        """从 429 响应头解析服务端建议的等待秒数。
+
+        硅基流动/ OpenAI 兼容服务可能返回：
+          - retry-after: 秒数或 HTTP 日期
+          - x-ratelimit-reset-requests: 如 "6s" / "500ms"
+          - x-ratelimit-reset-tokens:  如 "1m0s" / "60s"（TPM 限流常见）
+        解析失败则返回 fallback（指数退避值）。
+        """
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        # httpx.Headers 大小写不敏感，但Mock/普通 dict 不一定，手动归一化。
+        hdr = {str(k).lower(): v for k, v in headers.items()}
+
+        def _parse_seconds(raw) -> Optional[float]:
+            if raw is None:
+                return None
+            text = str(raw).strip()
+            if not text:
+                return None
+            # 纯数字秒
+            try:
+                return max(0.0, float(text))
+            except ValueError:
+                pass
+            # Go duration 风格：1m0s / 30s / 500ms / 1h2m3s
+            total = 0.0
+            matched = False
+            for value, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", text, re.I):
+                matched = True
+                factor = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[unit.lower()]
+                total += float(value) * factor
+            if matched:
+                return max(0.0, total)
+            # HTTP-date
+            try:
+                from email.utils import parsedate_to_datetime
+                dt = parsedate_to_datetime(text)
+                if dt is not None:
+                    from datetime import datetime, timezone
+                    now = datetime.now(dt.tzinfo or timezone.utc)
+                    return max(0.0, (dt - now).total_seconds())
+            except Exception:
+                pass
+            return None
+
+        for key in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+            parsed = _parse_seconds(hdr.get(key))
+            if parsed is not None:
+                return parsed
+        return fallback
+
     async def _generate_with_retry(self, prompt_msgs, tools_schema):
         is_rl = getattr(self._llm, "is_rate_limited", False)
         max_attempts = 5 if is_rl else 2
         base_delay = 4.0 if is_rl else 1.0
         last_exc = None
-        from openai import RateLimitError
+        total_wait = 0.0
         for attempt in range(max_attempts):
             try:
                 return await asyncio.to_thread(
@@ -52,12 +112,24 @@ class Decider:
                 last_exc = exc
                 if attempt == max_attempts - 1:
                     raise
-                delay = base_delay * (2 ** attempt) + random.uniform(0, 1.0)
-                delay = min(delay, 30.0)
+                # 指数退避作为兜底；优先采用服务端建议（如 TPM reset ≈ 60s）。
+                fallback = min(base_delay * (2 ** attempt), 30.0) + random.uniform(0, 1.0)
+                server_hint = self._rate_limit_delay(exc, fallback)
+                # 加少量抖动，确保 TPM 窗口真正跨过后才重试；但设总预算上限避免卡死。
+                delay = min(server_hint + random.uniform(0.1, 1.0), _RATE_LIMIT_MAX_SINGLE_WAIT)
+                if total_wait + delay > _RATE_LIMIT_MAX_TOTAL_WAIT:
+                    logger.warning(
+                        "[decider] 429 rate limit: retry budget exhausted "
+                        "(waited=%.1fs, next=%.1fs, cap=%.1fs), aborting",
+                        total_wait, delay, _RATE_LIMIT_MAX_TOTAL_WAIT,
+                    )
+                    raise
+                total_wait += delay
                 logger.warning(
-                    "[decider] 429 rate limit (model=%s, is_rl=%s), retry %d/%d in %.1fs",
+                    "[decider] 429 rate limit (model=%s, is_rl=%s), retry %d/%d in %.1fs "
+                    "(server_hint=%.1fs, fallback=%.1fs)",
                     getattr(self._llm, "model", "?"), is_rl,
-                    attempt + 1, max_attempts, delay,
+                    attempt + 1, max_attempts, delay, server_hint, fallback,
                 )
                 await asyncio.sleep(delay)
         raise last_exc
@@ -151,7 +223,15 @@ class Decider:
                     raise exc2
             else:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
-                logger.exception("[decider] llm failed (elapsed=%.1fms)", elapsed_ms)
+                # 429 是可预期的限流（重试已在 _generate_with_retry 打过 warning），
+                # 不应再打完整 traceback 制造日志噪音；其余异常保留堆栈便于排查。
+                if isinstance(exc, RateLimitError):
+                    logger.warning(
+                        "[decider] llm rate-limited after retries (elapsed=%.1fms): %s",
+                        elapsed_ms, str(exc)[:200],
+                    )
+                else:
+                    logger.exception("[decider] llm failed (elapsed=%.1fms)", elapsed_ms)
                 try:
                     dump_llm_call(
                         kind="decide",
