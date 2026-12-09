@@ -75,7 +75,7 @@ LocalRAGService.query_stream(message, top_k, use_rag)
   ├─ 3. SSE 先推送 resources 事件
   │     yield {type: "resources", resources: [...]}
   │
-  ├─ 4. ModelScopeLLM.stream_generate(prompt)
+  ├─ 4. LLMProvider.stream_generate(prompt)
   │     └─ yield text chunks
   │
   └─ 5. resolve_asset_tags(final_text, retrieved_resources)

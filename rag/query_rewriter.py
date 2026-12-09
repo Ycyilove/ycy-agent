@@ -154,7 +154,7 @@ class QueryRewriter:
 
     # ────────── 主流程 ──────────
 
-    def rewrite(self, query: str, timeout_hint: float = 10.0) -> str:
+    def rewrite(self, query: str) -> str:
         """改写 query。失败或实体丢失时返回原 query。"""
         if not query or not query.strip():
             return query

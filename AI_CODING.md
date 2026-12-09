@@ -6,6 +6,8 @@
 
 ---
 
+## 编码注释请使用中文
+
 ## 📋 Docs 目录索引
 
 | 文件 | 什么时候读 |
@@ -51,11 +53,11 @@ backend → core → ports ← tools/rag/mcp_client/infra
 |---|---|
 | 加一个新的内置工具 | `docs/tool-system.md` |
 | 改 Agent 的工具选择逻辑 | `docs/agent-orchestration.md` |
-| 加一个新的 LLM 模型来源 | `docs/backend.md` 的 ModelScopeLLM 章节 |
+| 改 LLM 生成参数 / 429 退避 | `docs/backend.md` 的 LLM 服务章节 |
 | 改 RAG 的检索策略 | `docs/rag.md` |
 | 加一个新的 MCP server 类型 | `docs/mcp.md` |
 | 改前端的状态结构 | `docs/frontend.md` |
-| 不知道从哪开始 | `docs/architecture.md`（全局分层图） |
+| 不知道从哪开始 | `docs/architecture.md`（全局分层图，**任何改动前必读**） |
 
 ---
 
@@ -65,10 +67,11 @@ backend → core → ports ← tools/rag/mcp_client/infra
 |---|---|---|
 | 静态段路由被 path param 吞 | 注册顺序 | `backend/routes/sessions.py` |
 | TRANSFORMERS_OFFLINE 值不确定 | 两处 setdefault 冲突 | `backend/config.py` vs `rag/vector_store.py` |
-| LocalModelService 非真正流式 | 同步 + 逐字切片 | `core/llm/local_model.py` |
-| MODEL_SOURCE 切换不生效 | 全局变量，已存在实例不更新 | `backend/config.py` |
+| 429 TPM 限流重试全失败 | 硅基流动无 Retry-After 头，须等完整窗口 | `core/task/decider.py`（`LLM_TPM_WINDOW_SECONDS`） |
+| 文本 LLM 只能有一个 | 统一走硅基流动，勿加回多模型路由 | `core/llm/provider.py::LLMProvider` |
 | MCP anyio task group 跨 task 崩溃 | 必须在同一 asyncio task enter/exit | 已通过 MCPWorker 解决 |
-| Orchestrator snapshot 恢复丢字段 | mandatory_next_tool 未含 | `tools/orchestration/state.py` |
+| 工具召回阈值被覆盖 | 勿用低 min_score 覆盖策略层 0.35 | `backend/deps.py::_tools_schema` |
+| 大结果进 answer 被截断 | 需落盘 + read_tool_result 补读 | `ExecutionGateway._offload_if_large` |
 
 ---
 

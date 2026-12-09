@@ -64,6 +64,13 @@ htmlcov/
 *.tmp
 temp/
 out.txt
+.backups/
+.parsed_document_cache.json
+parsed_document_cache.json
+*.bak
+启动搜索排除命令.txt
+msg.txt
+TODO
 
 # ===== 生成的中间产物（按需保留）=====
 # 如果你不想提交这些 chunk 文件，取消下面注释

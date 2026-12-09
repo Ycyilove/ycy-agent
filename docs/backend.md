@@ -18,8 +18,8 @@
 ```
 backend/
 ├── app.py           # FastAPI 装配层：lifespan、CORS、路由注册
-├── config.py        # 环境变量加载、全局 MODEL_SOURCE
-├── deps.py          # 7 个全局单例 factory
+├── config.py        # 环境变量加载（LLM 参数/429 退避/RAG/沙箱等）
+├── deps.py          # 全局单例 factory（LLM / task engine / RAG / MCP）
 └── routes/
     ├── health.py    # 健康检查 + 惰性模块状态
     ├── agent.py     # Agent 任务流（SSE 主入口 + 审批续跑）
@@ -38,14 +38,16 @@ backend/
 
 | Factory | 返回类型 | 延迟初始化 |
 |---|---|---|
-| `get_tool_agent()` | `ToolAgent` | 首次调用触发 `tools.loader.load_all_tools()` |
-| `get_tool_shortlister()` | `ToolShortlister \| None` | 失败返回 None，不阻塞 |
+| `get_tool_shortlister()` | `ShortlistStrategy` | 工具语义召回（真源在 shortlist.py） |
 | `get_local_rag_service()` | `LocalRAGService` | FAISS + ResourceManager |
 | `get_agent_task_service()` | `AgentTaskService` | 注入所有 provider |
-| `get_llm()` | `ModelScopeLLM` | 在线 SiliconFlow / 本地模型 |
-| `get_multimodal_client()` | `MultimodalClient` | Anthropic Messages API（惰性加载） |
+| `get_task_engine()` | `TaskEngine` | decider + executor + verifier + recorder |
+| `get_llm()` | `LLMProvider` | **唯一文本 LLM**：硅基流动（默认 Qwen/Qwen3-8B） |
+| `get_multimodal_client()` | `MultimodalClient` | 独立图片/PDF 通道（惰性加载） |
 
-> ⚠️ 已存在的实例不会自动跟随 MODEL_SOURCE 切换。需要重启服务。
+> ⚠️ 已删除旧的多模型路由（`MODEL_SOURCE` / ModelScopeLLM / local_model）：
+> 文本 LLM 统一走硅基流动，配置见 `.env` 的 `SILICONFLOW_*` / `DEFAULT_MODEL`。
+> 修改配置后需重启服务。
 
 ---
 
@@ -125,25 +127,25 @@ backend/
 |---|---|---|
 | GET | `/` | 运行状态 |
 | GET | `/api/modules/status` | 惰性模块加载状态 |
-| GET | `/api/model/info` | 当前模型来源 |
-| POST | `/api/model/switch` | online / local |
+| GET | `/api/health` | 健康检查 |
+
+> 旧的 `/api/model/info` 与 `/api/model/switch`（online/local 切换）已随多模型路由删除；
+> 当前模型由 `.env` 的 `DEFAULT_MODEL` 决定，切换需改配置并重启。
 
 ---
 
-## 两套 LLM 服务
+## LLM 服务（core/llm/provider.py）
 
-### ModelScopeLLM（core/llm/provider.py）
-- **在线模式**: `SILICONFLOW_API_KEY` + `langchain_openai.ChatOpenAI`
-- **本地模式**: 委托 `LocalModelService`
-- 命名不一致：类名 `ModelScopeLLM` 实际用的是 SiliconFlow
+### LLMProvider（唯一文本 LLM）
+- 硅基流动 OpenAI 兼容接口：`SILICONFLOW_API_KEY` + `langchain_openai.ChatOpenAI`
+- 默认模型 `Qwen/Qwen3-8B`（`DEFAULT_MODEL` 可配），文本生成/function calling 统一走这里
+- `ModelScopeLLM` 仅作为兼容别名保留（指向 `LLMProvider`）；本地模型分支已删除
 
-### MultimodalClient
-- 惰性加载 `anthropic` 包
-- base_url 指向 ModelScope，模型硬编码为 `deepseek-ai/DeepSeek-V4.1-Flash`
+### MultimodalClient（独立通道）
+- 惰性加载 `anthropic` 包，仅图片/PDF 分析使用，不参与文本 LLM 路由
+- base_url 指向 ModelScope，模型 `deepseek-ai/DeepSeek-V4.1-Flash`，由 `MODESCOPE_API_KEY` 控制
 
-### LocalModelService
-- 支持 ModelScope 和 HuggingFace 两种加载路径
-- ⚠️ `stream_generate` 是"同步生成 + 逐字切片"，非真正逐 token 流式
+> 429 限流退避见 [agent-orchestration.md](agent-orchestration.md) 与 `LLM_TPM_WINDOW_SECONDS` 配置。
 
 ---
 
