@@ -136,6 +136,13 @@ LLM_PROMPT_BUDGET_TOKENS = int(os.getenv('LLM_PROMPT_BUDGET_TOKENS', '8000'))
 LLM_MAX_TOKENS = int(os.getenv('LLM_MAX_TOKENS', '4096'))
 LLM_TEMPERATURE = float(os.getenv('LLM_TEMPERATURE', '0.7'))
 
+# 429 TPM 限流退避：硅基流动的 429 不返回 Retry-After 头，且 Qwen3-8B 免费层
+# 是固定 TPM 配额。遇到 "TPM limit reached" 时须等待一个完整计费窗口，
+# 5s→10s→20s 的指数退避在 60s 窗口内会连续撞墙，属于无效重试。
+LLM_TPM_WINDOW_SECONDS = int(os.getenv('LLM_TPM_WINDOW_SECONDS', '65'))
+# 429 重试总等待预算（秒）：超过即放弃，避免长时间挂起请求。
+LLM_429_MAX_TOTAL_WAIT = int(os.getenv('LLM_429_MAX_TOTAL_WAIT', '140'))
+
 # 模型上下文窗口（用于 ContextGovernor 预算；缺省保守 32K）
 LLM_CONTEXT_WINDOW = int(os.getenv('LLM_CONTEXT_WINDOW', '32768'))
 

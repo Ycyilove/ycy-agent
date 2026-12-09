@@ -6,6 +6,24 @@
 
 ## 🔴 高优先级
 
+### ✅ -1. 429 TPM 限流：日志格式串报错 + 无效指数退避（已修复 2026-12-09）
+- **位置**: `infra/debug_log/llm.py::begin_turn`、`core/task/decider.py::_generate_with_retry`、`core/task/engine.py::_decide`
+- **问题**: ①`begin_turn` 日志格式串只有 3 个 `%s` 却传 4 个参数，每次请求打
+  `--- Logging error --- TypeError`；②硅基流动 429 不返回 `Retry-After` 头，
+  旧逻辑用 5s→10s→20s→30s 指数退避，而 Qwen3-8B 免费层是 60s TPM 固定窗口，
+  退避全程在窗口内 → 连续 429 后崩溃，且 decider/engine 各打一遍完整 traceback。
+- **修复**:
+  - 补齐第 4 个 `%s`；
+  - `_rate_limit_delay()` 解析 `retry-after` / `x-ratelimit-reset-{tokens,requests}`
+    （秒 / Go duration / HTTP-date），服务端无头则回退；
+  - `_is_tpm_limit()` 识别 "TPM limit reached"，TPM 限流直接等一个完整计费窗口
+    （`LLM_TPM_WINDOW_SECONDS` 默认 65s），RPM 仍走指数退避；
+  - 429 降级为 `stop_reason=rate_limited` 事件 + warning 日志，不再重复 traceback；
+  - 总等待预算 `LLM_429_MAX_TOTAL_WAIT`（默认 140s）防止长时间挂起。
+- **说明**: 根因是账号级 TPM 配额，非代码 bug。若持续 429，需降低调用频率、
+  错峰、减少 agent loop 步数，或升级到 Pro 付费模型（更高配额）。
+  回归测试 `tests/test_rate_limit_and_logging.py`（13 项）。
+
 ### ✅ 0. 知识库检索成功但 answer 阶段读不到内容（已修复 2026-12-09）
 - **位置**: `core/task/service.py::_process_orchestrator_event` / `_stream_single_tool`
 - **根因**: 结果进 `tool_execution_context` 前被 `_PRODUCTIVE_KEYS` 白名单过滤；

@@ -16,9 +16,13 @@ from infra.debug_log.llm import dump_llm_call
 
 logger = logging.getLogger(__name__)
 
-# 429 退避预算：TPM 窗口通常是 60s，单次等待需能覆盖；总等待设上限避免长时间卡死。
-_RATE_LIMIT_MAX_SINGLE_WAIT = 65.0
-_RATE_LIMIT_MAX_TOTAL_WAIT = 120.0
+# 429 退避默认值（可被 config 覆盖）：
+# -硅基流动 Qwen3-8B 免费层是固定 TPM 配额，429 不返回 Retry-After 头；
+#  "TPM limit reached" 必须等一个完整计费窗口，5s→10s→20s 的指数退避
+#  在 60s 窗口内会连续撞墙（本轮日志已实证）。
+_DEFAULT_TPM_WINDOW_SECONDS = 65.0
+_DEFAULT_429_MAX_TOTAL_WAIT = 140.0
+_MAX_RATE_LIMIT_ATTEMPTS = 4
 
 
 class Decider:
@@ -94,13 +98,39 @@ class Decider:
                 return parsed
         return fallback
 
+    @staticmethod
+    def _is_tpm_limit(exc: RateLimitError) -> bool:
+        """判断是否为 TPM（每分钟 token）限流。
+
+        硅基流动的错误体形如 "TPM limit reached"；RPM 限流则是 "RPM limit"。
+        TPM 是滑动窗口耗尽，短退避无效，必须等窗口刷新。
+        """
+        text = str(exc).lower()
+        body = str(getattr(exc, "body", None) or "").lower()
+        return "tpm" in text or "tpm" in body
+
+    @staticmethod
+    def _rate_limit_budget() -> tuple[float, float]:
+        """读取 (TPM 窗口秒数, 429 总等待预算)，失败时用默认值。"""
+        window = _DEFAULT_TPM_WINDOW_SECONDS
+        cap = _DEFAULT_429_MAX_TOTAL_WAIT
+        try:
+            from core import ports
+            cfg = ports.get_config()
+            if cfg is not None:
+                window = max(5.0, float(getattr(cfg, "LLM_TPM_WINDOW_SECONDS", 0) or window))
+                cap = max(window + 5.0, float(getattr(cfg, "LLM_429_MAX_TOTAL_WAIT", 0) or cap))
+        except Exception:
+            pass
+        return window, cap
+
     async def _generate_with_retry(self, prompt_msgs, tools_schema):
         is_rl = getattr(self._llm, "is_rate_limited", False)
-        max_attempts = 5 if is_rl else 2
         base_delay = 4.0 if is_rl else 1.0
+        tpm_window, max_total_wait = self._rate_limit_budget()
         last_exc = None
         total_wait = 0.0
-        for attempt in range(max_attempts):
+        for attempt in range(_MAX_RATE_LIMIT_ATTEMPTS):
             try:
                 return await asyncio.to_thread(
                     self._llm.generate,
@@ -110,26 +140,38 @@ class Decider:
                 )
             except RateLimitError as exc:
                 last_exc = exc
-                if attempt == max_attempts - 1:
+                if attempt == _MAX_RATE_LIMIT_ATTEMPTS - 1:
                     raise
-                # 指数退避作为兜底；优先采用服务端建议（如 TPM reset ≈ 60s）。
+                is_tpm = self._is_tpm_limit(exc)
                 fallback = min(base_delay * (2 ** attempt), 30.0) + random.uniform(0, 1.0)
                 server_hint = self._rate_limit_delay(exc, fallback)
-                # 加少量抖动，确保 TPM 窗口真正跨过后才重试；但设总预算上限避免卡死。
-                delay = min(server_hint + random.uniform(0.1, 1.0), _RATE_LIMIT_MAX_SINGLE_WAIT)
-                if total_wait + delay > _RATE_LIMIT_MAX_TOTAL_WAIT:
+
+                if is_tpm:
+                    # TPM 限流：必须等一个完整计费窗口。指数退避（5/10/20/30s）
+                    # 都在 60s 窗口内，会连续撞墙——这是上一版的实证 bug。
+                    # 服务端给了更大的 reset 值就以它为准；否则用配置窗口。
+                    delay = max(server_hint, tpm_window) + random.uniform(0, 1.0)
+                    kind = "tpm-window"
+                else:
+                    # RPM / 其他限流：服务端建议优先，否则指数退避。
+                    delay = server_hint + random.uniform(0, 1.0)
+                    kind = "rpm-backoff"
+
+                if total_wait + delay > max_total_wait:
                     logger.warning(
-                        "[decider] 429 rate limit: retry budget exhausted "
-                        "(waited=%.1fs, next=%.1fs, cap=%.1fs), aborting",
-                        total_wait, delay, _RATE_LIMIT_MAX_TOTAL_WAIT,
+                        "[decider] 429 retry budget exhausted (waited=%.1fs, next=%.1fs, "
+                        "cap=%.1fs, kind=%s). 账号级配额可能已被其它并发请求占满，aborting",
+                        total_wait, delay, max_total_wait, kind,
                     )
                     raise
                 total_wait += delay
                 logger.warning(
-                    "[decider] 429 rate limit (model=%s, is_rl=%s), retry %d/%d in %.1fs "
-                    "(server_hint=%.1fs, fallback=%.1fs)",
-                    getattr(self._llm, "model", "?"), is_rl,
-                    attempt + 1, max_attempts, delay, server_hint, fallback,
+                    "[decider] 429 rate limit (model=%s, kind=%s), retry %d/%d in %.1fs "
+                    "(server_hint=%.1fs, tpm_window=%.1fs, waited=%.1fs/%.1fs). "
+                    "若为 TPM 配额耗尽，请降低调用频率/错峰/升级配额",
+                    getattr(self._llm, "model", "?"), kind,
+                    attempt + 1, _MAX_RATE_LIMIT_ATTEMPTS, delay,
+                    server_hint, tpm_window, total_wait, max_total_wait,
                 )
                 await asyncio.sleep(delay)
         raise last_exc
