@@ -50,8 +50,15 @@ class FAISSVectorStore:
     def _init_embeddings(self):
         from infra.embedding import get_encoder
         self.embeddings = get_encoder(self.embedding_model, local_files_only=True)
-        # B12 兼容层：get_embedding_dimension 内部处理 get_sentence_embedding_dimension 的 FutureWarning
-        self.embedding_dimension = getattr(self.embeddings, 'get_sentence_embedding_dimension', lambda: self.embeddings.encode(['x']).shape[1])()
+        # 新版 sentence-transformers 已把 get_sentence_embedding_dimension 重命名为
+        # get_embedding_dimension；优先用新方法，消除 FutureWarning。
+        _dim_fn = getattr(
+            self.embeddings, "get_embedding_dimension", None
+        ) or getattr(self.embeddings, "get_sentence_embedding_dimension", None)
+        if _dim_fn is not None:
+            self.embedding_dimension = _dim_fn()
+        else:
+            self.embedding_dimension = self.embeddings.encode(["x"]).shape[1]
         logger.info(
             "[faiss] embedding ready: model=%s dim=%d",
             self.embedding_model, self.embedding_dimension,

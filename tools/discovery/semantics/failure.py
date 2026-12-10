@@ -1,4 +1,4 @@
-"""Tool failure classification + recovery hints.
+"""工具失败分类与恢复提示。
 
 设计原则（dsh 风格）：
     **只在 LLM 从原文拿不到信息时补充 hint**，其余一律信任 LLM 读原文。

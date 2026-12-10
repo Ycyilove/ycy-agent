@@ -1,4 +1,4 @@
-"""Semantics subpackage: tool intent tags + failure classification."""
+"""语义子包：工具意图标签与失败分类。"""
 
 from .tags import (
     INTENT_TAG_DESCRIPTIONS,

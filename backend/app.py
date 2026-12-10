@@ -217,7 +217,7 @@ app.add_middleware(
 
     
 # ─────────────────────────────────────────────────────────────
-# knowledge_tools RAG provider
+# knowledge_tools 的 RAG provider
 # ─────────────────────────────────────────────────────────────
 
 knowledge_tools.set_rag_provider(get_local_rag_service)

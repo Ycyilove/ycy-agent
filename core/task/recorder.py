@@ -1,4 +1,4 @@
-"""StepRecorder: single persistence point for task steps."""
+"""StepRecorder：任务步骤的唯一持久化入口。"""
 from __future__ import annotations
 
 import logging

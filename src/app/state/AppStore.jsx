@@ -17,6 +17,7 @@ const initialState = {
   // 已被前端处理过的 approval id 集合。
   // 客户端权威，不会被后端 SSE 覆盖。
   resolvedApprovalIds: new Set(),
+  sessionLatestTurn: {}, // ← 新增：key:sessionId, value:最新turn_id
 };
 
 function reducer(state, action) {
@@ -376,6 +377,17 @@ function reducer(state, action) {
 
     case 'TOGGLE_RIGHT':
       return { ...state, rightCollapsed: !state.rightCollapsed };
+
+          case 'TASK_STARTED': {
+      const { sessionId, turnId } = action;
+      return {
+        ...state,
+        sessionLatestTurn: {
+          ...state.sessionLatestTurn,
+          [sessionId]: turnId,
+        },
+      };
+    }
 
     case 'APPROVAL_REQUIRED': {
       const { taskId, stepId, approval } = action.payload;

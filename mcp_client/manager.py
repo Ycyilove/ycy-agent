@@ -497,6 +497,8 @@ class MCPClientManager:
                 idempotent=spec.idempotent_hint,
                 essential_when=_essential,
                 capability_tags=_caps,
+                # P2-2：注册事务完成前置为未就绪，避免半完成态被 shortlist 召回
+                ready=False,
             )
 
         self.server_tool_names[server_name] = {
@@ -540,6 +542,15 @@ class MCPClientManager:
             len(self.resources[server_name])
             + len(self.resource_templates[server_name])
         )
+
+        # P2-2：连接事务全部完成（工具 + 资源 + 模板均已发现），
+        # 此刻才把工具标记为就绪。注册期若失败，工具保持 ready=False 不会被召回。
+        try:
+            mark_ready = getattr(register_tool, "mark_ready", None)
+            if callable(mark_ready):
+                mark_ready([spec.public_name for spec in server_tools])
+        except Exception:
+            logger.exception("[dsh][mcp] mark_ready failed for %s", server_name)
 
     @staticmethod
     def _split_public_name(public_name: str) -> tuple[str, str, str]:
@@ -748,19 +759,23 @@ class MCPClientManager:
     async def disconnect(self, server_name: str) -> None:
         connection = self.connections.pop(server_name, None)
         if connection is not None:
-            # stdio/sse 的 anyio task group 必须在“创建它的 task”里退出。
-            # 这里不做 gather / wait_for / 外部 kill，直接同步关闭；
-            # 连接已从注册表移除，后续调用会快速失败。
             try:
                 await connection.stack.aclose()
             except RuntimeError as error:
-                logger.warning(
-                    "[dsh][mcp] disconnect %s: aclose skipped (%s: %s)",
-                    server_name, type(error).__name__, error,
-                )
+                msg = str(error)
+                if "Attempted to exit a cancel scope" in msg:
+                    logger.debug(
+                        "[dsh][mcp] disconnect %s: cross‑task cancel‑scope ignored (%s)",
+                        server_name, error,
+                    )
+                else:
+                    logger.warning(
+                        "[dsh][mcp] disconnect %s: aclose skipped (%s: %s)",
+                        server_name, type(error).__name__, error,
+                    )
             except BaseExceptionGroup as eg:
-                logger.warning(
-                    "[dsh][mcp] disconnect %s: taskgroup close error: %s",
+                logger.debug(
+                    "[dsh][mcp] disconnect %s: taskgroup close ignored: %s",
                     server_name, eg,
                 )
             except Exception:
@@ -769,6 +784,7 @@ class MCPClientManager:
                     server_name,
                 )
         self.statuses.get(server_name, {}).update({"status": "disconnected"})
+
 
     async def close(self) -> None:
         # 顺序关闭，不能用 gather 起新 task：那会让 cancel scope 在

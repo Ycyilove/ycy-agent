@@ -3,20 +3,25 @@ import { approveAgentTask } from '../../services/api';
 import { useApp } from '../../app/state/AppContext';
 
 export default function ApprovalCard({ approval, taskId, stepId }) {
-  const { dispatch } = useApp();
+  const { dispatch, state } = useApp();
   const [busy, setBusy] = useState(false);
-  const resolvedRef = useRef(false);      // ← 用 ref，跨重渲染保持
+  const resolvedRef = useRef(false);
+
+  const sessionId = approval.sessionId || approval.session_id;
+  // 当前会话最新轮次
+  const latestTurn = state.sessionLatestTurn?.[sessionId];
+  // 当前这条审批对应的轮次
+  const approvalTurn = approval.turn_id;
+  // 判断是否过期：审批的turn < 当前会话最新turn → 说明用户已经发了新一轮提问，旧审批作废
+  const isStale = approvalTurn != null && latestTurn != null && approvalTurn < latestTurn;
 
   const resolve = async (requestedAction) => {
-    if (resolvedRef.current || busy) return;
+    if (resolvedRef.current || busy || isStale) return;
 
     const resolvedAction = requestedAction === 'save-as' ? 'allow' : requestedAction;
     const currentTaskId = approval.taskId || taskId;
     const currentStepId = approval.stepId || stepId;
 
-    // session_id 后端必填，缺失就 422。先校验再置 resolved，
-    // 避免缺字段时卡片被永久禁用。
-    const sessionId = approval.sessionId || approval.session_id;
     if (!sessionId) {
       dispatch({
         type: 'UPDATE_STEP',
@@ -34,7 +39,6 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
     resolvedRef.current = true;
     setBusy(true);
 
-    // 立刻把 step 状态改成 running，让父组件隐藏卡片
     if (currentStepId) {
       dispatch({
         type: 'UPDATE_STEP',
@@ -50,7 +54,7 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
         currentTaskId,
         approval.id,
         resolvedAction,
-        undefined,   // signal 占位
+        undefined,
         sessionId,
       );
       for await (const event of stream.events()) {
@@ -87,13 +91,16 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
     }
   };
 
-  // 不再依赖 resolved state 隐藏卡片——父组件根据 step.status 处理
+  const buttonDisabled = busy || resolvedRef.current || isStale;
 
   return (
-    <div className="rounded-md border border-[var(--warning)]/40 bg-[var(--warning)]/5 p-3">
+    <div className={`rounded-md border border-[var(--warning)]/40 bg-[var(--warning)]/5 p-3 ${isStale ? 'opacity-60' : ''}`}>
       <div className="mb-2 flex items-start gap-2">
         <span className="mt-0.5 text-[var(--warning)]">⚠</span>
         <div className="min-w-0 flex-1">
+          {isStale && (
+            <div className="text-xs text-red-500 mb-1">该审批已过期（已有新一轮对话）</div>
+          )}
           {approval.toolName && (
             <div className="text-[11px] text-[var(--muted)]">
               工具：<span className="font-mono">{approval.toolName}</span>
@@ -110,34 +117,37 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
       <div className="flex flex-wrap items-center gap-2">
         <button
           onClick={() => resolve('allow')}
-          disabled={busy || resolvedRef.current}
-          className="rounded-md bg-[var(--warning)] px-3 py-1 text-xs font-medium text-[var(--bg)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          disabled={buttonDisabled}
+          className="rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
         >
           允许
         </button>
+
+        <button
+          onClick={() => resolve('allow-session')}
+          disabled={buttonDisabled}
+          className="rounded-md bg-[var(--accent)] px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+        >
+          本次会话始终允许
+        </button>
+
         <button
           onClick={() => resolve('deny')}
-          disabled={busy || resolvedRef.current}
-          className="rounded-md border border-[var(--border)] px-3 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text)] disabled:opacity-50"
+          disabled={buttonDisabled}
+          className="rounded-md bg-red-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-50"
         >
           拒绝
         </button>
+
         {approval.canSaveAs && (
           <button
             onClick={() => resolve('save-as')}
-            disabled={busy || resolvedRef.current}
+            disabled={buttonDisabled}
             className="rounded-md border border-[var(--border)] px-3 py-1 text-xs text-[var(--muted)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text)] disabled:opacity-50"
           >
             另存为…
           </button>
         )}
-        <button
-          onClick={() => resolve('allow-session')}
-          disabled={busy || resolvedRef.current}
-          className="ml-auto text-[11px] text-[var(--dim)] transition-colors hover:text-[var(--muted)] disabled:opacity-50"
-        >
-          本次会话始终允许
-        </button>
       </div>
     </div>
   );

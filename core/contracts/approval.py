@@ -19,7 +19,7 @@ class ApprovalRecord:
     expires_at: float
     decision: str = "pending"
     consumed: bool = False
-
+    turn_id: Optional[int] = None
 
 @dataclass(frozen=True)
 class ApprovalGrant:

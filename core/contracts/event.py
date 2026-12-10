@@ -1,4 +1,4 @@
-"""Event contracts. Pure data, SSE encoding lives in L1."""
+"""事件契约：仅含纯数据，SSE 编码在 L1 层。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

@@ -1,4 +1,4 @@
-"""Read a previously offloaded tool result. task_id is injected by TaskEngine."""
+"""读取此前已转储的工具结果。task_id 由 TaskEngine 注入。"""
 from __future__ import annotations
 
 import json

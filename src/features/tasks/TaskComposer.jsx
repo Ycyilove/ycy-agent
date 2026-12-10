@@ -110,6 +110,15 @@ export default function TaskComposer() {
 
   const applyTaskEvent = useCallback(
     (taskId, event) => {
+      if (event.type === 'task_started') {
+        dispatch({
+          type: "TASK_STARTED",
+          sessionId: event.session_id,
+          turnId: event.turn_id
+        });
+        return;
+      }
+      
       if (event.type === 'task') {
         if (event.session_id) {
           dispatch({
@@ -166,7 +175,7 @@ export default function TaskComposer() {
             reason: event.reason,
           },
         });
-        
+
         // 同时更新 Step 状态为 waiting_approval，以便 TimelineStep 能渲染 ApprovalCard
         dispatch({
           type: 'UPSERT_STEP',

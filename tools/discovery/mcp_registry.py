@@ -1,7 +1,7 @@
-"""Dynamic MCP tool registration: extracted from ToolAgent.
+"""动态 MCP 工具注册：从 ToolAgent 中抽取。
 
-Standalone functions bound to a registry + mcp manager via partial.
-Signature of register_dynamic_tool mirrors the old ToolAgent method.
+独立函数，通过 partial 绑定到 registry 与 mcp manager。
+register_dynamic_tool 的签名与旧 ToolAgent 方法保持一致。
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ def register_dynamic_tool(
     capability_tags=(),
     registry,
     mcp_manager=None,
+    ready=True,
 ):
     from tools.security import assign_trust_level
     trust_level = assign_trust_level(name, origin, mcp_manager)
@@ -43,6 +44,7 @@ def register_dynamic_tool(
         trust_level=trust_level,
         essential_when=tuple(essential_when or ()),
         capability_tags=tuple(capability_tags or ()),
+        ready=bool(ready),
     )
     return handler
 
@@ -57,6 +59,13 @@ def unregister_dynamic_tool(name, *, registry):
 def make_register(registry, mcp_manager):
     def _register(**kwargs):
         return register_dynamic_tool(registry=registry, mcp_manager=mcp_manager, **kwargs)
+
+    # P2-2：附加就绪标记入口，供 MCP 连接事务完成后把工具置为 ready。
+    # manager 用 duck-type 检查（hasattr(register_tool, "mark_ready")），
+    # 不改注册函数签名，向后兼容其它注入源。
+    _register.mark_ready = lambda names: [
+        registry.set_ready(n, True) for n in (names or ())
+    ]
     return _register
 
 

@@ -166,7 +166,7 @@ class LLMProvider:
         }
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        # extract token usage from LangChain AIMessage
+        # 从 LangChain AIMessage 中提取 token 用量
         usage = {}
         meta = getattr(resp, "response_metadata", None) or {}
         tok = meta.get("token_usage") or meta.get("usage") or {}
@@ -312,7 +312,7 @@ class MultimodalClient:
     def stream_analyze(self, messages, max_tokens=4096):
         self._ensure_client()
         with self.client.messages.stream(
-            model="deepseek-ai/DeepSeek-V4.1-Flash",
+            model="Qwen/Qwen3-8B",
             messages=messages,
             max_tokens=max_tokens,
         ) as stream:
@@ -325,7 +325,7 @@ class MultimodalClient:
     def analyze(self, messages, max_tokens=2048):
         self._ensure_client()
         r = self.client.messages.create(
-            model="deepseek-ai/DeepSeek-V4.1-Flash",
+            model="Qwen/Qwen3-8B",
             messages=messages,
             max_tokens=max_tokens,
         )

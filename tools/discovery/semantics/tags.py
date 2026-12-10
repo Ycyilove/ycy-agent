@@ -1,4 +1,4 @@
-"""Tool intent tags.
+"""工具意图标签。
 
 策略 A：给每个工具打"用途标签"，让 LLM 按标签选工具而不是按名字猜。
 """
@@ -44,7 +44,7 @@ INTENT_TAG_DESCRIPTIONS: Dict[str, str] = {
 
 # 工具基名 → 用途标签
 _TOOL_INTENT_TAGS_BY_SUFFIX: Dict[str, List[str]] = {
-    # MCP filesystem
+    # MCP filesystem 工具
     "read_file": ["read_text"],
     "read_file": ["read_text", "read_binary"],
     "read_media_file": ["read_binary"],

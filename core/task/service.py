@@ -1,4 +1,4 @@
-"""Task orchestration for the Agent workbench.
+"""Agent 工作台的任务编排。
 
 关键设计：
     - RAG 兜底已移除——让 orchestrator 通过 search_knowledge 工具自己决策
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def sse_event(event_type: str, **payload: Any) -> str:
-    """Encode one JSON event for the browser's EventSource parser."""
+    """编码单条 JSON 事件，供浏览器 EventSource 解析。"""
     return (
         f"data: {json.dumps({'type': event_type, **payload}, ensure_ascii=False)}\n\n"
     )
@@ -40,7 +40,7 @@ async def with_sse_done(
     events: AsyncIterator[str],
     is_disconnected: Optional[Callable[[], Any]] = None,
 ) -> AsyncIterator[str]:
-    """Append the conventional SSE terminator, with periodic heartbeat.
+    """追加标准的 SSE 结束符，并周期性发送心跳。
 
     is_disconnected: 可选，返回 bool 或 awaitable[bool] 的回调。
                      客户端断开时停止泵出事件并取消上游生成器。
@@ -120,7 +120,7 @@ async def with_sse_done(
     yield "data: [DONE]\n\n"
 
 class AgentTaskService:
-    """Coordinate task planning, tool execution, approvals, and persistence."""
+    """协调任务规划、工具执行、审批与持久化。"""
 
     def __init__(
         self,

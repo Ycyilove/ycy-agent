@@ -1,4 +1,4 @@
-"""Global factories, now backed by core.runtime.Runtime."""
+"""全局工厂，现由 core.runtime.Runtime 支撑。"""
 from __future__ import annotations
 
 import logging
@@ -162,24 +162,54 @@ def get_task_engine():
                 goal = content
                 break
             names = None
+            score_hints = None
             if goal:
                 from tools.discovery.semantics.index.strategies.shortlist import (
                     select_tool_names,
                 )
+
+                # P1-1：健康状态检查器——剔除已下线/报错的动态 MCP 工具。
+                def _tool_healthy(name: str, meta: Any) -> bool:
+                    runtime = get_runtime()
+                    proxy = runtime.mcp_proxy if runtime else None
+                    if proxy is None or not name.startswith("mcp__"):
+                        return True
+                    parts = name.split("__", 2)
+                    if len(parts) < 2:
+                        return True
+                    server = parts[1]
+                    for st in (proxy.status() or []):
+                        if st.get("name") == server:
+                            return st.get("status") in (
+                                "connected", "configured",
+                            )
+                    return False  # 找不到 server 状态 → 视为不健康
+
                 try:
-                    names = select_tool_names(
+                    # P0-1：取回召回信号（相关度/歧义/generic），透传给 LLM
+                    result = select_tool_names(
                         goal, registry,
                         failures=getattr(ctx, "failures", None),
                         mode=ctx.mode,
                         # 元工具始终保留：回答阶段补读大结果需要它
                         always_keep=("read_tool_result",),
                         strategy=get_tool_shortlister(),
+                        return_signals=True,
+                        # P0-2：源头过滤——候选池不含越权工具
+                        allowed_danger_levels=allowed,
+                        # P1-1：健康状态过滤
+                        health_checker=_tool_healthy,
                     )
+                    if isinstance(result, tuple):
+                        names, score_hints = result
+                    else:
+                        names = result
                 except Exception:
                     logger.exception("[deps] tool recall failed; using full catalog")
 
             return to_openai_tools(
                 registry, allowed_danger_levels=allowed, shortlist=names,
+                score_hints=score_hints,
             )
 
         decider = Decider(get_llm(), tools_schema_provider=_tools_schema)

@@ -1,1 +1,1 @@
-"""Backend HTTP layer (routes + app assembly)."""
+"""后端 HTTP 层（路由与应用装配）。"""

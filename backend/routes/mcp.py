@@ -160,7 +160,7 @@ def _config_to_mapping(config: MCPServerConfig) -> dict:
 
 
 def _unregister_tools(manager: Any, registry: Any, name: str) -> None:
-    """Unregister all tools a server registered."""
+    """注销某个 server 注册的全部工具。"""
     for tool_name in list(manager.server_tool_names.get(name, set())):
         try:
             unregister_dynamic_tool(tool_name, registry=registry)

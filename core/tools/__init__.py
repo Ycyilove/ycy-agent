@@ -1,1 +1,1 @@
-"""core.tools: execution layer. Only depends on core.contracts + tools.result."""
+"""core.tools：执行层，仅依赖 core.contracts 与 tools.result。"""
