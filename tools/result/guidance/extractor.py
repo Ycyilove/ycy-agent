@@ -1,4 +1,4 @@
-"""MCP guidance extraction."""
+"""MCP 引导信息提取。"""
 
 from __future__ import annotations
 

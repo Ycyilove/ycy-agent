@@ -498,6 +498,8 @@ class MCPClientManager:
                 idempotent=spec.idempotent_hint,
                 essential_when=_essential,
                 capability_tags=_caps,
+                # P2-2：注册事务完成前置为未就绪，避免半完成态被 shortlist 召回
+                ready=False,
             )
 
         self.server_tool_names[server_name] = {
@@ -541,6 +543,15 @@ class MCPClientManager:
             len(self.resources[server_name])
             + len(self.resource_templates[server_name])
         )
+
+        # P2-2：连接事务全部完成（工具 + 资源 + 模板均已发现），
+        # 此刻才把工具标记为就绪。注册期若失败，工具保持 ready=False 不会被召回。
+        try:
+            mark_ready = getattr(register_tool, "mark_ready", None)
+            if callable(mark_ready):
+                mark_ready([spec.public_name for spec in server_tools])
+        except Exception:
+            logger.exception("[dsh][mcp] mark_ready failed for %s", server_name)
 
     @staticmethod
     def _split_public_name(public_name: str) -> tuple[str, str, str]:
@@ -833,6 +844,7 @@ class MCPClientManager:
                 )
         
         self.statuses.get(server_name, {}).update({"status": "disconnected"})
+
 
     async def close(self) -> None:
         # 顺序关闭，不能用 gather 起新 task：那会让 cancel scope 在

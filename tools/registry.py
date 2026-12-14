@@ -109,6 +109,16 @@ class ToolMetadata:
     #   generic  —— 跨域通用（shell/run_command），走保底配额，不参与相似度竞争
     # 显式声明而非靠 embedding 猜，解决通用工具"什么都不专精→召回率低"的结构性问题。
     generality: str = "specific"
+    # capability_signature: 能力签名（P2-1），用于语义召回后的适配性校验。
+    # 格式：{"domain": str, "protocol": str, "input_formats": tuple[str]}
+    # 例：{"domain": "storage", "protocol": "sqlite", "input_formats": ("local_file",)}
+    # 为空表示未声明（不做签名校验，保持兼容）。
+    capability_signature: dict = field(default_factory=dict)
+    # depends_on: 前置依赖工具名（P2-2）。shortlist 选中本工具时自动带入依赖项，
+    # 避免 decider 拿到碎片工具却缺少前置能力。
+    depends_on: tuple = ()
+    # ready: 工具是否已就绪（P2-2）。动态 MCP 注册在 schema 校验 + 索引更新完成后才置 True。
+    ready: bool = True
 
 
 class ToolRegistry:
@@ -132,7 +142,10 @@ class ToolRegistry:
                  required: List[str] = None,
                  essential_when: tuple = (),
                  capability_tags: tuple = (),
-                 generality: str = "specific"):
+                 generality: str = "specific",
+                 capability_signature: dict = None,
+                 depends_on: tuple = (),
+                 ready: bool = True):
         """工具注册装饰器（支持 required 显式声明）"""
         def decorator(func: Callable):
             tool_name = name or func.__name__
@@ -179,6 +192,9 @@ class ToolRegistry:
                 essential_when=essential_when,
                 capability_tags=capability_tags,
                 generality=generality,
+                capability_signature=capability_signature,
+                depends_on=depends_on,
+                ready=ready,
             )
 
             @wraps(func)
@@ -206,8 +222,11 @@ class ToolRegistry:
         required: List[str] = None,
         trust_level: int = 0,
         essential_when: tuple = (),
-        capability_tags: tuple = (),
+        capability_tags: tuple = (), 
         generality: str = "specific",
+        capability_signature: dict = None,
+        depends_on: tuple = (),
+        ready: bool = True,
     ) -> Callable:
         if input_schema is None and parameters:
             input_schema = _build_input_schema(parameters, required)
@@ -246,6 +265,9 @@ class ToolRegistry:
             essential_when=_ess,
             capability_tags=_caps,
             generality=generality,
+            capability_signature=capability_signature or {},
+            depends_on=depends_on,
+            ready=ready,
         )
         return func
         
@@ -263,6 +285,14 @@ class ToolRegistry:
 
     def get_metadata(self, name: str) -> Optional[ToolMetadata]:
         return self._metadata.get(name)
+
+    def set_ready(self, name: str, ready: bool = True) -> bool:
+        """设置工具就绪标志（P2-2：动态 MCP 注册事务完成后调用）。"""
+        meta = self._metadata.get(name)
+        if meta is None:
+            return False
+        meta.ready = bool(ready)
+        return True
 
     def get_all_metadata(self) -> Dict[str, ToolMetadata]:
         return self._metadata.copy()
@@ -323,7 +353,10 @@ def tool(name: str = None, description: str = "",
          required: List[str] = None,
          essential_when: tuple = (),
          capability_tags: tuple = (),
-         generality: str = "specific"):
+         generality: str = "specific",
+         capability_signature: dict = None,
+         depends_on: tuple = (),
+         ready: bool = True):
     """工具注册装饰器（简写）
 
     required: 显式声明必填参数名列表。为空时用函数注解推断（无默认值者）。
@@ -343,6 +376,9 @@ def tool(name: str = None, description: str = "",
         essential_when=essential_when,
         capability_tags=capability_tags,
         generality=generality,
+        capability_signature=capability_signature,
+        depends_on=depends_on,
+        ready=ready,
     )
 
 
@@ -353,31 +389,61 @@ def get_registry() -> ToolRegistry:
 # OpenAI function calling schema 转换（重构新增）
 # ─────────────────────────────────────────────────────────────
 
+def danger_level_allowed(
+    meta: Any,
+    allowed_danger_levels: set | None,
+) -> bool:
+    """危险等级是否允许（P0-2：shortlist 与 to_openai_tools 共用的单一规则来源）。
+
+    allowed_danger_levels=None 表示不限制（agent 全模式）。
+    """
+    if allowed_danger_levels is None:
+        return True
+    return getattr(meta, "danger_level", "safe") in allowed_danger_levels
+
+
 def to_openai_tools(
     registry: "ToolRegistry",
     *,
     allowed_danger_levels: set | None = None,
     shortlist: list[str] | None = None,
+    score_hints: dict[str, dict] | None = None,
 ) -> list[dict]:
     """把 ToolRegistry 转成 OpenAI function calling 的 tools 参数。
 
     不裁剪：默认返回全量。allowed_danger_levels 仅在安全模式（如 ask）下过滤。
+    score_hints（P0-1）：{tool_name: {score, generic, ambiguous}}，
+    附加到 description 末尾，让 LLM 知道候选可信度差异。
     """
     out: list[dict] = []
     for meta in registry.get_all_metadata().values():
         if shortlist is not None and meta.name not in shortlist:
             continue
-        if (
-            allowed_danger_levels is not None
-            and meta.danger_level not in allowed_danger_levels
-        ):
+        if not danger_level_allowed(meta, allowed_danger_levels):
             continue
         schema = meta.input_schema or {"type": "object", "properties": {}}
+        desc = meta.description or ""
+
+        # P0-1：在工具描述里附加召回信号（OpenAI tools schema 无独立字段）
+        hints = (score_hints or {}).get(meta.name)
+        if hints:
+            parts = []
+            if "score" in hints and not hints.get("generic"):
+                parts.append(f"召回相关度={hints['score']:.2f}")
+            if hints.get("generic"):
+                parts.append("通用兜底工具")
+            if hints.get("ambiguous"):
+                parts.append("注意：候选意图接近，请仔细甄别")
+            if hints.get("always_keep"):
+                parts.append("元工具（常驻）")
+            if parts:
+                desc = f"{desc}\n[召回信号] {'；'.join(parts)}"
+
         out.append({
             "type": "function",
             "function": {
                 "name": meta.name,
-                "description": meta.description or "",
+                "description": desc,
                 "parameters": schema,
             },
         })

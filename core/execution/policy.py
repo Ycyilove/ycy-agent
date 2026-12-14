@@ -1,8 +1,8 @@
-"""Policy evaluator: pure function, no IO, table-driven testable.
+"""策略判定器：纯函数、无 IO，可用表格驱动测试。
 
-Decision matrix (mode x danger x trust x workspace).
-SSRF check is injected via url_checker (optional).
-allow-always grants are queried via always_grant (optional).
+决策矩阵（模式 × 危险等级 × 信任级别 × 工作区）。
+SSRF 检查通过 url_checker 注入（可选）。
+allow-always 授权通过 always_grant 查询（可选）。
 """
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def _path_in_workspace(path: str, workspace: Iterable[str]) -> bool:
 
 
 class DefaultPolicyEvaluator:
-    """Default policy. Table-driven and side-effect free."""
+    """默认策略：表格驱动、无副作用。"""
 
     def __init__(
         self,

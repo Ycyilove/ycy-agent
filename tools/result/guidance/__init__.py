@@ -1,4 +1,4 @@
-"""Guidance extraction subpackage.
+"""引导信息提取子包。
 
 从任意 MCP 工具返回里提取"下一步引导"，分层设计：
     L1：MCP 协议层（isError / content[].text / structuredContent）

@@ -1,7 +1,7 @@
-"""TaskEngine: single state machine.
+"""TaskEngine：单一状态机。
 
-Dependencies injected: decider, executor, recorder, verifier.
-Approval orchestration lives in Executor; engine only transitions state.
+依赖注入：decider、executor、recorder、verifier。
+审批编排由 Executor 负责；engine 只做状态流转。
 """
 from __future__ import annotations
 
@@ -140,6 +140,15 @@ class TaskEngine:
     def _update_ledger(self, ctx: RunContext, intent, outcome) -> None:
         """把工具执行结果写入结构化工作记忆（异常安全，绝不打断主流程）。"""
         try:
+            # P1-2：喂给成功率统计器（异常安全，不影响主流程）
+            try:
+                from tools.security.success_tracker import get_success_tracker
+                get_success_tracker().record(
+                    getattr(intent, "name", "") or "", bool(getattr(outcome, "success", False))
+                )
+            except Exception:
+                logger.exception("[engine] success tracker record failed")
+
             ledger = ctx.ledger
             if not ledger.goal:
                 ledger.goal = next(

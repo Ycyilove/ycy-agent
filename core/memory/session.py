@@ -1,4 +1,4 @@
-"""Lightweight session memory. SQLite backed, no external services."""
+"""轻量会话记忆：基于 SQLite，不依赖外部服务。"""
 import sqlite3
 import uuid
 import json

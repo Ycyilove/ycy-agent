@@ -1,4 +1,4 @@
-"""Parse LLM streaming output into thinking / answer segments.
+"""把 LLM 流式输出切分为思考段与回答段。
 
 把原本混在 task_service._stream_answer 里的"边读流边切分思考/回答"逻辑
 抽出来，用一个纯函数式接口驱动。

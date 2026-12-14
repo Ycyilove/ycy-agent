@@ -1,4 +1,4 @@
-"""Prompt construction for AgentTaskService.
+"""AgentTaskService 的 prompt 构造。
 
 把 prompt 相关的纯函数逻辑从 task_service 里抽出来，便于单测和维护。
 """

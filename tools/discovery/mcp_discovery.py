@@ -1,4 +1,4 @@
-"""Discovery tools that let the orchestrator search the public MCP Registry."""
+"""发现类工具：让编排器能搜索公开的 MCP Registry。"""
 
 from __future__ import annotations
 
@@ -518,7 +518,7 @@ class _SearchAdapter:
     """把 mcp_discovery 的 tavily/fetch 兜底搜索适配成 core.ports.SearchPort。"""
 
     async def search_web(self, query: str, max_results: int = 5):
-        """尝试 tavily -> fetch。返回已格式化文本；失败返回 None。"""
+        """尝试 tavily 搜索；fetch仅用于url抓取，不做关键词搜索。返回已格式化文本；失败返回 None。"""
         try:
             manager = _get_manager()
         except Exception:
@@ -543,9 +543,9 @@ class _SearchAdapter:
                         {"query": query, "max_results": max_results},
                     )
                 else:
-                    payload = await manager.call_tool(
-                        "mcp__fetch__fetch", {"url": query},
-                    )
+                    # fetch 仅支持url参数，无法执行关键词搜索，直接跳过
+                    logger.debug("[dsh][search_port] skip fetch for text query")
+                    continue
                 import json as _json
                 return _json.dumps(
                     payload, ensure_ascii=False, default=str

@@ -1,4 +1,4 @@
-"""Runtime configuration shared by backend services."""
+"""后端服务共享的运行时配置。"""
 
 import os
 

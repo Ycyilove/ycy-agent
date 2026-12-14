@@ -1,4 +1,4 @@
-"""Unified ToolInvoker: builtin + MCP in one path. No gateway, no approval here."""
+"""统一工具调用器：内置工具与 MCP 走同一路径。此处不负责网关与审批。"""
 from __future__ import annotations
 
 import inspect

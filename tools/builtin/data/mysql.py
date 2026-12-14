@@ -144,6 +144,7 @@ def close_all_connections():
     description="连接到 MySQL 数据库，支持自然语言配置或JSON格式",
     category="database",
     danger_level="medium",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "config": {"type": "str", "description": "数据库配置，支持三种格式：1) JSON字符串 {\"host\":\"localhost\",\"port\":3306,\"user\":\"root\",\"password\":\"xxx\",\"database\":\"mydb\"}  2) 自然语言如'主机localhost，用户root，密码123，数据库mydb'  3) 留空使用环境变量"},
         "host": {"type": "str", "description": "数据库主机地址（当 config 为空时使用）"},
@@ -210,6 +211,7 @@ def mysql_connect(
     description="执行 SQL SELECT 查询",
     category="database",
     danger_level="medium",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "sql": {"type": "str", "description": "SQL 查询语句 (SELECT)"},
         "config": {"type": "str", "description": "数据库配置，支持自然语言或JSON，留空使用环境变量"},
@@ -279,6 +281,7 @@ def mysql_query(
     description="执行 INSERT/UPDATE/DELETE 写操作",
     category="database",
     danger_level="high",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "sql": {"type": "str", "description": "SQL 写操作语句"},
         "config": {"type": "str", "description": "数据库配置，支持自然语言或JSON，留空使用环境变量"}
@@ -329,6 +332,7 @@ def mysql_execute(
     description="查看数据库中的所有表",
     category="database",
     danger_level="safe",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "config": {"type": "str", "description": "数据库配置，支持自然语言或JSON"}
     },
@@ -372,6 +376,7 @@ def mysql_show_tables(config: str = "") -> Dict[str, Any]:
     description="查看表结构（字段、类型、约束）",
     category="database",
     danger_level="safe",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "table": {"type": "str", "description": "表名"},
         "config": {"type": "str", "description": "数据库配置，支持自然语言或JSON"}
@@ -425,6 +430,7 @@ def mysql_describe_table(
     description="查看 MySQL 服务器上所有数据库",
     category="database",
     danger_level="safe",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "config": {"type": "str", "description": "数据库配置，支持自然语言或JSON"}
     },
@@ -466,6 +472,7 @@ def mysql_show_databases(config: str = "") -> Dict[str, Any]:
     description="统计表中的记录数",
     category="database",
     danger_level="safe",
+    capability_signature={"domain": "database", "protocol": "mysql"},
     parameters={
         "table": {"type": "str", "description": "表名"},
         "where": {"type": "str", "description": "WHERE 条件（可选）"},

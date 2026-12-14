@@ -1,4 +1,4 @@
-"""Runtime: owns all long-lived resources, replaces module-level singletons."""
+"""运行时：托管所有长生命周期资源，取代模块级单例。"""
 from __future__ import annotations
 
 import asyncio

@@ -1,4 +1,4 @@
-"""Wire ports at startup. No dynamic __getattr__ forwarding."""
+"""启动时装配 ports。不使用动态 __getattr__ 转发。"""
 from __future__ import annotations
 import logging
 from dataclasses import dataclass

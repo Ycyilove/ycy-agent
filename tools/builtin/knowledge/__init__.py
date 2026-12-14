@@ -1,11 +1,9 @@
-"""
-Knowledge base tools: generic primitives for the Agent to query RAG.
+"""知识库工具：供 Agent 查询 RAG 的通用原语。
 
-These are read-only "safe" tools. The model orchestrates them freely
-to answer questions like "randomly pick an image from the knowledge base"
-without us writing task-specific endpoints.
+这些都是只读的"安全"工具，模型可自由编排它们来回答类似
+"从知识库里随机挑一张图片"这样的问题，无需我们编写任务专用端点。
 
-The RAG service instance is injected at app startup via set_rag_provider().
+RAG 服务实例在应用启动时通过 set_rag_provider() 注入。
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ _rag_provider = None
 
 
 def set_rag_provider(provider) -> None:
-    """Inject the LocalRAGService provider at app startup."""
+    """应用启动时注入 LocalRAGService provider。"""
     global _rag_provider
     _rag_provider = provider
 
@@ -32,7 +30,7 @@ def _get_rag():
 
 
 def _resource_to_dict(resource: Any) -> Dict[str, Any]:
-    """Convert ResourceRecord → plain dict for JSON serialization."""
+    """把 ResourceRecord 转为普通字典，便于 JSON 序列化。"""
     return {
         "id": resource.id,
         "filename": resource.filename,
@@ -55,7 +53,7 @@ def _resource_to_dict(resource: Any) -> Dict[str, Any]:
     danger_level="safe",
 )
 def knowledge_stats() -> Dict[str, Any]:
-    """Return RAG knowledge base statistics."""
+    """返回 RAG 知识库统计信息。"""
     try:
         rag = _get_rag()
         stats = rag.get_stats()
@@ -76,7 +74,7 @@ def knowledge_stats() -> Dict[str, Any]:
     danger_level="safe",
 )
 def list_knowledge_sources() -> Dict[str, Any]:
-    """List all indexed source documents."""
+    """列出所有已索引的源文档。"""
     try:
         rag = _get_rag()
         stats = rag.get_stats()
@@ -121,7 +119,7 @@ def list_knowledge_resources(
     kind: Optional[str] = None,
     limit: int = 20,
 ) -> Dict[str, Any]:
-    """List resources with optional filtering."""
+    """列出资源，支持可选过滤条件。"""
     try:
         rag = _get_rag()
         repository = rag.resource_manager.repository
@@ -161,7 +159,7 @@ def list_knowledge_resources(
     danger_level="safe",
 )
 def get_knowledge_resource(resource_id: str) -> Dict[str, Any]:
-    """Fetch a single resource by id."""
+    """按 id 获取单个资源。"""
     try:
         rag = _get_rag()
         record = rag.resource_manager.repository.get(resource_id)

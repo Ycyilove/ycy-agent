@@ -1,6 +1,6 @@
-"""Executor: wraps ExecutionGateway and derives side events.
+"""执行器：包装 ExecutionGateway 并派生副作用事件。
 
-Owns file_log, trash, resource extraction, and approval request.
+负责文件日志、回收站、资源提取与审批请求。
 """
 from __future__ import annotations
 

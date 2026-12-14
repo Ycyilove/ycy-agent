@@ -128,7 +128,7 @@ def format_tool_result(
                         output += "\n[truncated] The content above is partial. You can either summarize based on what you have, or call read_file_lines to read more.\n"
                     else:
                         output += f"[file content]:\n{_content}\n"
-                    # Drop content from result to avoid duplicate leftover output
+                    # 丢弃结果中的 content，避免重复输出残留内容
                     result = ToolCallResult(
                         tool_name=result.tool_name, success=result.success,
                         result={k: v for k, v in result.result.items() if k != "content"},
@@ -323,10 +323,10 @@ def format_tool_result(
 
 
 def format_outcome(outcome, *, available_tools=None) -> str:
-    """Adapt ToolOutcome to the legacy formatter.
+    """把 ToolOutcome 适配到旧版格式化器。
 
-    Keeps tools.result.format.format_tool_result as the single formatting kernel.
-    No business imports outside tools layer.
+    保持 tools.result.format.format_tool_result 为唯一的格式化内核。
+    tools 层之外不引入业务依赖。
     """
     from tools.types import ToolCallResult
     legacy = ToolCallResult(

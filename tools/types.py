@@ -1,4 +1,4 @@
-"""Tool call related dataclasses."""
+"""工具调用相关的数据类。"""
 
 from __future__ import annotations
 

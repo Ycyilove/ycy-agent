@@ -1,4 +1,4 @@
-"""Stage 1：goal → IntentFrame。
+"""阶段 1：goal → IntentFrame。
 
 原 maybe_discover 的 L1：`IntentNormalizer().normalize(goal)`。
 """

@@ -1,4 +1,4 @@
-"""Decider: LLM call + message append + repeat guard."""
+"""决策器：负责 LLM 调用、消息追加与重复调用防护。"""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ import re
 import time
 from typing import Any, Optional
 
-from openai import RateLimitError
+from openai import APITimeoutError, APIError, RateLimitError
 
 from core.contracts import ChatMessage, RunContext, ToolCall
 from infra.debug_log.llm import dump_llm_call
@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TPM_WINDOW_SECONDS = 65.0
 _DEFAULT_429_MAX_TOTAL_WAIT = 140.0
 _MAX_RATE_LIMIT_ATTEMPTS = 4
+# 网络超时重试：provider 注释说"重试统一由 Decider 处理"，但原实现只处理
+# RateLimitError，APITimeoutError 直接冒泡（日志实证：48s→120s 超时无重试）。
+# 超时重试次数保守设 2，退避短，避免叠加成分钟级等待。
+_MAX_TIMEOUT_ATTEMPTS = 2
+_TIMEOUT_RETRY_BASE_DELAY = 2.0
+# 单次超时的总预算（秒）：超过则不再重试，避免雪崩
+_TIMEOUT_TOTAL_BUDGET = 300.0
 
 
 class Decider:
@@ -130,7 +137,10 @@ class Decider:
         tpm_window, max_total_wait = self._rate_limit_budget()
         last_exc = None
         total_wait = 0.0
-        for attempt in range(_MAX_RATE_LIMIT_ATTEMPTS):
+        started_at = time.time()
+        timeout_retries = 0
+        # 用更大的次数上限，429 与 timeout 各自用自己的计数器控制重试次数
+        for attempt in range(max(_MAX_RATE_LIMIT_ATTEMPTS, _MAX_TIMEOUT_ATTEMPTS)):
             try:
                 return await asyncio.to_thread(
                     self._llm.generate,
@@ -174,6 +184,31 @@ class Decider:
                     server_hint, tpm_window, total_wait, max_total_wait,
                 )
                 await asyncio.sleep(delay)
+
+            except (APITimeoutError, TimeoutError) as exc:
+                # 网络/读超时：provider 层 max_retries=0，这里补上有限重试。
+                # 与 429 分开计数，避免把"配额等待预算"消耗在纯网络慢上。
+                last_exc = exc
+                if timeout_retries >= _MAX_TIMEOUT_ATTEMPTS - 1:
+                    logger.error(
+                        "[decider] LLM 超时，已重试 %d 次仍失败 (elapsed=%.1fs)。"
+                        "模型=%s，建议降低 max_tokens / 检查网络或切换模型",
+                        timeout_retries, time.time() - started_at,
+                        getattr(self._llm, "model", "?"),
+                    )
+                    raise
+                timeout_retries += 1
+                delay = _TIMEOUT_RETRY_BASE_DELAY * timeout_retries + random.uniform(0, 1)
+                if time.time() - started_at + delay > _TIMEOUT_TOTAL_BUDGET:
+                    logger.error("[decider] 超时重试预算耗尽，aborting")
+                    raise
+                logger.warning(
+                    "[decider] LLM 读超时 (elapsed=%.1fs)，retry %d/%d in %.1fs",
+                    time.time() - started_at, timeout_retries,
+                    _MAX_TIMEOUT_ATTEMPTS, delay,
+                )
+                await asyncio.sleep(delay)
+
         raise last_exc
 
 

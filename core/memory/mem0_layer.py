@@ -32,7 +32,6 @@ from typing import Any, Dict, List, Optional
 
 from core import ports
 
-
 def _mem0_cfg():
     """运行时配置。未注入时降级返回默认值（import 期还没注入）。"""
     cfg = ports.get_config()
@@ -212,11 +211,11 @@ def _extract_paths_from_params(tool_name: str, params: Dict[str, Any]) -> List[s
 
 
 def _extract_paths_from_result(result: Any) -> List[str]:
-    """Extract paths from tool result. Only trust structured path keys.
+    """从工具结果中提取路径，只信任结构化的路径字段。
 
-    Security note - do not scan free-text values such as message or
-    output. They may contain user-controlled paths that would pollute
-    long-term memory.
+    安全提示：不要扫描 message、output 这类自由文本字段，
+    其中可能含有用户可控的路径，会污染长期记忆。
+    
     """
     if result is None:
         return []
@@ -259,21 +258,24 @@ def _resolve_local_snapshot(models_dir: str, model_name: str) -> Optional[str]:
     return None
     
 def _build_config() -> Dict[str, Any]:
-    """构造 Mem0 config。
+    """构造 Mem0 config（mem0ai 2.1.0 兼容版）。
 
-    方案 A：事实提取用规则（infer=False），不调 LLM。
+    修复（2026-12-10）：
+        旧代码传 `Memory(custom_embedding=...)`，但 mem0ai 2.x 的
+        Memory.__init__ 只接受 config，自定义 embedding 必须通过
+        config.embedder 配置。正确做法是用 huggingface provider +
+        本地 bge-small-zh 快照路径（与 RAG 同模型，512 维）。
     """
     project_root = os.path.dirname(
         os.path.dirname(os.path.dirname(__file__))
     )
-    # B12 改：用 RAG_EMBEDDING_MODEL（bge-small-zh-v1.5），与 RAG 同模型
+    # 与 RAG 共用 embedding 模型，避免两套向量空间
     _cfg = ports.get_config()
     _embed_model = (
         getattr(_cfg, "RAG_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
         if _cfg is not None else "BAAI/bge-small-zh-v1.5"
     )
-    _mini_name = _embed_model
-    _local_snap = resolve_local_model_dir(_mini_name) or _mini_name
+    _local_snap = resolve_local_model_dir(_embed_model) or _embed_model
     hf_cache = os.path.join(project_root, "models")
     qdrant_path = os.path.join(project_root, "data", "mem0_qdrant")
 
@@ -290,11 +292,8 @@ def _build_config() -> Dict[str, Any]:
             "provider": "huggingface",
             "config": {
                 "model": _local_snap,
-                "embedding_dims": 512,   # B12 改：bge-small-zh-v1.5 dim=512
-                "model_kwargs": {
-                    "device": "cpu",
-                    "cache_folder": hf_cache,
-                },
+                "embedding_dims": 512,
+                "model_kwargs": {"device": "cpu", "cache_folder": hf_cache},
             },
         },
         "vector_store": {
@@ -302,17 +301,12 @@ def _build_config() -> Dict[str, Any]:
             "config": {
                 "collection_name": "agent_facts",
                 "path": qdrant_path,
-                "embedding_model_dims": 512,   # B12 改：bge-small-zh-v1.5 dim=512
+                "embedding_model_dims": 512,
             },
         },
     }
 
-
 def init_mem0() -> bool:
-    """启动时调用（在线程池里跑）。未启用 / 依赖缺失时静默返回 False。
-
-    无论成功失败，都会 set ready event，让 wait_until_ready() 不再阻塞。
-    """
     global _memory, _enabled, _init_started_at, _init_error
 
     _init_started_at = time.time()
@@ -332,13 +326,12 @@ def init_mem0() -> bool:
         return _finish(False)
 
     try:
-        from mem0 import Memory  # noqa: F401
+        from mem0 import Memory
     except ImportError:
         logger.info("[mem0] 未安装 mem0ai，结构化记忆关闭")
         _enabled = False
         return _finish(False)
 
-    # ── 关键：Mem0 的 embedder 走 HF，先强制离线，避免联网校验卡 30s+ ──
     _offline_keys = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
     _backup = {k: os.environ.get(k) for k in _offline_keys}
     for k in _offline_keys:
@@ -346,10 +339,11 @@ def init_mem0() -> bool:
 
     try:
         config = _build_config()
-        from mem0 import Memory
+        # mem0ai 2.x：Memory.__init__ 只接受 MemoryConfig 对象；
+        # 传 dict 必须用 from_config()（它内部做 MemoryConfig(**dict) 转换）。
         _memory = Memory.from_config(config)
         _enabled = True
-        logger.info("[mem0] 已启用 (backend=local, embed=hf, store=qdrant)")
+        logger.info("[mem0] 已启用 (backend=local, embedder=huggingface local bge-small-zh, store=qdrant)")
         return _finish(True)
     except Exception as exc:
         _init_error = exc
@@ -363,7 +357,6 @@ def init_mem0() -> bool:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-
 
 async def wait_until_ready(timeout: float = 60.0) -> bool:
     """等 mem0 初始化完成。返回是否 enabled。

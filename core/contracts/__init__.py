@@ -1,4 +1,4 @@
-"""Contract layer: pure dataclass + Protocol, no business imports."""
+"""契约层：纯数据类与 Protocol，不引入业务逻辑。"""
 from .tool import ToolIntent, ToolOutcome, ToolStatus
 from .policy import PolicyDecision, PolicyDecisionKind, PolicyEvaluator
 from .approval import ApprovalGrant, ApprovalRecord, ApprovalCoordinator

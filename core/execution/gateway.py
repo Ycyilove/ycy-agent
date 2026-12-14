@@ -1,4 +1,4 @@
-"""ExecutionGateway: unique execution entry. Plan A: approval orchestrated by Engine."""
+"""ExecutionGateway：唯一执行入口。方案 A：审批由 Engine 编排。"""
 from __future__ import annotations
 
 import asyncio

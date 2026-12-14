@@ -13,17 +13,12 @@
     "tavily": {
       "transport": "stdio",
       "command": "cmd",
-      "args": [
-        "/c",
-        "npx",
-        "-y",
-        "tavily-mcp"
-      ],
+      "args": ["/c", "tavily-mcp"],
       "env_from": {
         "TAVILY_API_KEY": "TAVILY_API_KEY"
       },
-      "connect_timeout": 15,
-      "call_timeout": 30,
+      "connect_timeout": 20,
+      "call_timeout": 60,
       "retries": 2
     },
     "docgen": {
@@ -35,8 +30,8 @@
       ],
       "transport": "stdio",
       "env": {
-        "MCP_DOCGEN_OUTPUT_DIR": "D:\\Projects\\111\\LLM\\LLM",
-        "MCP_DOCGEN_INPUT_DIR": "D:\\Projects\\111\\LLM\\LLM"
+        "MCP_DOCGEN_OUTPUT_DIR": "D:\\ycy\\LLM\\LLM",
+        "MCP_DOCGEN_INPUT_DIR": "D:\\ycy\\LLM\\LLM"
       }
     }
   }

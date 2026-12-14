@@ -1,4 +1,4 @@
-"""Boot / shutdown. Now returns a Runtime instance."""
+"""启动与关闭流程。现在返回 Runtime 实例。"""
 from __future__ import annotations
 
 import asyncio

@@ -1,8 +1,8 @@
-"""SQLite-backed approval coordinator. Single source of truth.
+"""基于 SQLite 的审批协调器，唯一事实来源。
 
-Triple binding: task_id + session_id + params_hash.
-Params hash excludes __approval_id__ so that create/verify are consistent.
-allow-always: a persistent grant keyed by (session_id, tool_name).
+三重绑定：task_id + session_id + params_hash。
+参数哈希排除 __approval_id__，保证创建与校验一致。
+allow-always：以 (session_id, tool_name) 为键的持久化授权。
 """
 from __future__ import annotations
 
@@ -84,6 +84,7 @@ class SqliteApprovalCoordinator:
             params_hash=params_hash,
             created_at=now,
             expires_at=expires_at,
+            turn_id=ctx.turn_id,
         )
         with self._lock:
             with self._conn() as conn:

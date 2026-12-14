@@ -1,4 +1,4 @@
-"""Lazy module loader with background preload support.
+"""惰性模块加载器，支持后台预加载。
 
 设计目标：
     - 启动时不阻塞：app_lifespan 只注册预加载任务，不等待

@@ -86,7 +86,7 @@ def _list_to_records(
     page_numbers: List[int],
     schema: FieldSchema,
 ) -> List[Record]:
-    """Docling ListItem → Record。
+    """Docling ListItem 转 Record。
 
     列表项若形如 "key: value"，拆成 key 和 value 两个 Cell；
     否则整项一个 Cell。key 本身是字段名，不参与类型判定，

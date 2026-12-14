@@ -1,8 +1,8 @@
-"""Document resource storage and text-chunk/resource associations.
+"""文档资源存储，以及文本块与资源的关联。
 
-The FAISS index stores only searchable text and small metadata. Binary assets
-are kept on disk and indexed through a JSON sidecar so the feature works
-without adding a database dependency to the existing MVP.
+FAISS 索引只存可检索文本与少量元数据；二进制资源
+保存在磁盘上，通过 JSON 旁路文件建立索引，这样无需
+给现有 MVP 引入数据库依赖即可工作。
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class ResourceKind(str, Enum):
 
 @dataclass
 class ParsedResource:
-    """A binary resource extracted from an uploaded document."""
+    """从上传文档中提取的二进制资源。"""
 
     filename: str
     mime_type: str
@@ -92,7 +92,7 @@ def _unique(values: Iterable[str]) -> List[str]:
 
 
 class ResourceStore:
-    """Store extracted files below a controlled root directory."""
+    """把提取出的文件保存在受控根目录下。"""
 
     def __init__(self, root: str = "./rag_resources"):
         self.root = Path(root).resolve()
@@ -141,7 +141,7 @@ class ResourceStore:
 
 
 class ResourceRepository:
-    """JSON sidecar repository for resource metadata and chunk links."""
+    """资源元数据与文本块关联的 JSON 旁路仓库。"""
 
     def __init__(self, metadata_path: str = "./vector_store/resources.json"):
         self.metadata_path = Path(metadata_path)
@@ -429,15 +429,15 @@ def _extract_pdf_resources(content: bytes) -> List[ParsedResource]:
                     )
                 )
     except Exception:
-        # Text ingestion should continue even when optional asset extraction
-        # is not supported by a particular PDF implementation.
+        # 即使可选的资源提取失败，文本入库也应继续——
+        # 某些 PDF 实现不支持该提取能力。
         return resources
 
     return resources
 
 
 def extract_resources(content: bytes, filename: str) -> List[ParsedResource]:
-    """Extract embedded images and attachments from supported documents."""
+    """从支持的文档中提取内嵌图片与附件。"""
     extension = Path(filename).suffix.lower()
     if extension == ".pdf":
         resources = _extract_pdf_resources(content)
@@ -462,7 +462,7 @@ def extract_resources(content: bytes, filename: str) -> List[ParsedResource]:
 
 
 class ResourceManager:
-    """Coordinates extraction, persistence, file access and rendering."""
+    """协调提取、持久化、文件访问与渲染。"""
 
     def __init__(
         self,
@@ -588,7 +588,7 @@ class ResourceManager:
 
     @staticmethod
     def resolve_asset_tags(answer: str, resources: List[dict]) -> str:
-        """Replace only resource IDs returned by the current retrieval."""
+        """只替换本次检索返回的资源 ID。"""
         allowed = {resource["id"]: resource for resource in resources}
 
         def replace(match):
