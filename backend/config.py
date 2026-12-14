@@ -80,9 +80,9 @@ E2B_API_KEY = os.getenv('E2B_API_KEY', '')
 E2B_TEMPLATE = os.getenv('E2B_TEMPLATE', 'base')   # 预留给 JSON 覆盖
 
 # 本地 Docker 沙箱配置
-DOCKER_IMAGE = os.getenv('DOCKER_IMAGE', 'python:3.11-slim')
-DOCKER_MEMORY = os.getenv('DOCKER_MEMORY', '512m')
-DOCKER_CPU = float(os.getenv('DOCKER_CPU', '1.0'))
+DOCKER_IMAGE = os.getenv('DOCKER_IMAGE', 'agent-sandbox-pro')
+DOCKER_MEMORY = os.getenv('DOCKER_MEMORY', '2g')
+DOCKER_CPU = float(os.getenv('DOCKER_CPU', '2.0'))
 DOCKER_NETWORK = os.getenv('DOCKER_NETWORK', 'none')  # none = 禁止网络
 DOCKER_TIMEOUT = int(os.getenv('DOCKER_TIMEOUT', '30'))  # 容器启动+执行余量
 

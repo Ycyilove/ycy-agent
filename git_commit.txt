@@ -1,0 +1,7 @@
+1、完善沙箱潜在的预期执行命令覆盖面，补充沙箱提示词
+2、补充TaskComposer关于后端answer事件处理保证最终回复能够被消费
+3、修复已审批过、被新提问跳过的工具审批点击弹出仍然存在可触发的审批框的bug
+4、修复审批流接口最终回复无法显示并补充持久化以便刷新仍然获取回复内容
+5、
+新增内置工具：zip_tool.py、redis_client.py、sqlite.py、log_reader.py、net_diag.py、package_mgr.py、process.py
+完善内置工具：修正docx.py、pdf.py导入路径，对接docker沙箱的shell.py不设置白名单的新策略

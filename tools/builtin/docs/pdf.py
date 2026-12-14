@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # ── 复用 file.py 的路径保护 ──
 try:
-    from .file import is_safe_path
+    from ..fs.file import is_safe_path
 except ImportError:
     def is_safe_path(path: str, base_dir: str = None) -> bool:  # type: ignore
         return True

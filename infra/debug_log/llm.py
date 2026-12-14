@@ -160,7 +160,17 @@ def begin_turn(
     task_id: Optional[str],
     question: str,
 ) -> Optional[TurnContext]:
-    """开启一个新 turn。"""
+    """开启一个新 turn。如果已有活跃 turn，则记录警告并返回现有 context。"""
+    
+    # 【关键修复】检查是否已有活跃 Turn
+    existing_ctx = _current_turn.get()
+    if existing_ctx is not None:
+        logger.warning(
+            "[dsh][llm-debug] begin_turn called while another turn (%s) is active. Skipping.",
+            existing_ctx.turn_id
+        )
+        return existing_ctx
+    
     if not _is_enabled():
         return None
 
@@ -234,10 +244,7 @@ def begin_turn(
             logger.exception("[dsh][llm-debug] meta.json 写入失败")
 
         _current_turn.set(ctx)
-        logger.info(
-            "[dsh][llm-debug] turn started: %s / %s / %s / %s",
-            sid, tid, question_dir_name, turn_dir_name,
-        )
+        logger.info("[dsh][llm-debug] Turn started: %s, Context ID: %s", turn_id, id(ctx))
         return ctx
 
     except Exception:
@@ -251,9 +258,16 @@ def end_turn() -> None:
     if ctx is not None:
         try:
             _rebuild_aggregate(ctx)
+            logger.info("[dsh][llm-debug] Turn ended successfully: %s", ctx.turn_id)
         except Exception:
             logger.exception("[dsh][llm-debug] 重建 all-calls.json 失败")
-    _current_turn.set(None)
+        finally:
+            # 关键：无论成功失败，都清空 Context
+            _current_turn.set(None)
+    else:
+        # 关键修复：如果 Context 已经为空，说明已经被结束过了，静默忽略即可
+        # 不再报 Warning，因为这在嵌套 finally 块中是预期行为
+        logger.debug("[dsh][llm-debug] end_turn called but context already cleared (idempotent skip).")
 
 
 def current_turn() -> Optional[TurnContext]:
@@ -407,11 +421,34 @@ def dump_llm_call(
         return None
 
     ctx = _current_turn.get()
+    # 如果 ctx 为 None，尝试从全局 fallback 目录记录，而不是直接忽略
     if ctx is None:
         logger.warning(
-            "[dsh][llm-debug] dump_llm_call(%s) 但无当前 turn，已忽略", kind
+            "[dsh][llm-debug] dump_llm_call(%s) 无当前 turn，写入 fallback 目录", kind
         )
-        return None
+        try:
+            fallback_dir = _base_dir() / "_fallback"
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"orphan-{timestamp}-{kind}.json"
+            path = fallback_dir / filename
+            
+            record = {
+                "timestamp": datetime.now().isoformat(),
+                "kind": kind,
+                "tool_name": tool_name,
+                "model": model,
+                "error": error,
+                "prompt_len": len(prompt) if prompt else 0,
+                "response_len": len(response) if response else 0,
+                "note": "Orphaned call: No active turn context found."
+            }
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+            return str(path)
+        except Exception as e:
+            logger.exception("[dsh][llm-debug] Fallback logging failed")
+            return None
 
     try:
         idx = ctx.next_index()

@@ -439,20 +439,36 @@ class AgentTaskService:
     ):
         from core.contracts import RunContext, Budget, ChatMessage, ToolCall
         from backend.deps import get_task_engine
+        from infra.debug_log.llm import begin_turn, end_turn
+        from infra.debug_log.mem0 import begin_task as begin_mem0_task, end_task as end_mem0_task
 
-        from core.memory.mem0_layer import wait_until_ready
+        # 1. 等待依赖就绪
         try:
+            from core.memory.mem0_layer import wait_until_ready
             await wait_until_ready(timeout=5)
         except Exception:
             logger.exception("wait_until_ready failed")
+
         engine = get_task_engine()
-        from infra.debug_log.llm import begin_turn
-        begin_turn(session_id=session_id, task_id=task_id, question=message)
+        
+        # 2. 开启 Turn (增加幂等性检查)
+        current_ctx = None
         try:
-            from infra.debug_log.mem0 import begin_task as begin_mem0_task
+            # 检查是否已有活跃 Turn，避免嵌套
+            from infra.debug_log.llm import current_turn
+            if current_turn() is None:
+                current_ctx = begin_turn(session_id=session_id, task_id=task_id, question=message)
+            else:
+                logger.warning("[service] Turn already active, skipping begin_turn")
+        except Exception:
+            logger.exception("begin_turn failed")
+
+        try:
             begin_mem0_task(session_id=session_id, task_id=task_id, question=message)
         except Exception:
             logger.exception("begin_mem0_task failed")
+
+        # 3. 初始化会话和任务
         session_id = self._ensure_session(session_id, message)
         task_id = task_id or f"task-{uuid.uuid4().hex}"
 
@@ -462,6 +478,7 @@ class AgentTaskService:
         )
         self._record_session_input(session_id, message, attachments)
 
+        # 4. 构造消息历史
         memory = self._session_provider()
         prior = memory.get_conversation_context(session_id, 30) if session_id else history
         from core.task.answer.prompt_build import trim_history
@@ -521,19 +538,28 @@ class AgentTaskService:
             async for evt in engine.run(ctx):
                 d = evt.to_sse_dict()
                 yield "data: " + json.dumps(d, ensure_ascii=False, default=str) + "\n\n"
+        except Exception as e:
+            logger.exception(f"[service] Engine run failed for task {task_id}")
+            error_payload = {
+                "type": "error",
+                "message": f"任务执行出错: {str(e)}",
+                "code": "engine_crashed"
+            }
+            yield "data: " + json.dumps(error_payload, ensure_ascii=False) + "\n\n"
         finally:
             _tr.set_task_context("")
+            # 调用 end_turn (现在它是幂等的，调用两次也没事)
             try:
                 from infra.debug_log.llm import end_turn
                 end_turn()
-                try:
-                    from infra.debug_log.mem0 import end_task as end_mem0_task
-                    end_mem0_task()
-                except Exception:
-                    logger.exception("end_mem0_task failed")
             except Exception:
                 logger.exception("[service] end_turn failed")
-
+            
+            try:
+                from infra.debug_log.mem0 import end_task as end_mem0_task
+                end_mem0_task()
+            except Exception:
+                pass
 
     async def stream_approval_via_engine(self, task_id, approval_id, action):
         from core.contracts import RunContext
@@ -544,6 +570,7 @@ class AgentTaskService:
             await wait_until_ready(timeout=5)
         except Exception:
             logger.exception("wait_until_ready failed")
+        
         engine = get_task_engine()
         approvals = get_approvals()
         memory = self._session_provider()
@@ -580,9 +607,36 @@ class AgentTaskService:
 
         from tools.builtin import meta as _tr
         _tr.set_task_context(task_id)
+        
+        # ✅ 关键修复：跟踪是否已经发送过 answer 事件
+        has_sent_answer = False
+        
         try:
             async for evt in engine.resume(ctx, grant):
                 d = evt.to_sse_dict()
+                # 检查是否是 answer 事件
+                if d.get("type") == "answer":
+                    has_sent_answer = True
                 yield "data: " + json.dumps(d, ensure_ascii=False, default=str) + "\n\n"
+                
+            # ✅ 兜底：如果引擎运行结束但没发 answer，尝试从内存中找最后一条助手回复
+            # 这通常发生在审计失败或直接结束的情况下
+            if not has_sent_answer:
+                last_assistant_msg = next(
+                    (m.content for m in reversed(ctx.messages) if m.role == "assistant" and m.content),
+                    None
+                )
+                if last_assistant_msg:
+                    ans_step = self._step(
+                        f"{task_id}:approval-final-answer",
+                        "Agent 回复",
+                        "done",
+                        "answer",
+                        log=last_assistant_msg
+                    )
+                    self._persist_step(task_id, ans_step)
+                    yield "data: " + json.dumps({"type": "step", "step": ans_step}, ensure_ascii=False) + "\n\n"
+                    yield "data: " + json.dumps({"type": "answer", "text": last_assistant_msg}, ensure_ascii=False) + "\n\n"
+                    
         finally:
             _tr.set_task_context("")

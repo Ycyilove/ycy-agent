@@ -1,0 +1,36 @@
+# 基础镜像：使用 Debian Bookworm (Python 3.11)
+FROM python:3.11-slim
+
+# 1. 更换软件源为清华大学镜像源（更稳定）并增加重试机制
+RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources && \
+    sed -i 's/security.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources || \
+    (echo "deb https://mirrors.tuna.tsinghua.edu.cn/debian/ trixie main contrib non-free" > /etc/apt/sources.list && \
+     echo "deb https://mirrors.tuna.tsinghua.edu.cn/debian-security/ trixie-security main contrib non-free" >> /etc/apt/sources.list)
+
+# 2. 安装基础系统工具（轻量级，快速失败快速重试）
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends \
+    bash procps lm-sensors net-tools iputils-ping dnsutils curl wget jq git \
+    zip unzip tar gzip bzip2 vim nano file tree \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3. 安装重型开发工具（Java, Build-essential）
+# 单独一步安装，避免因为某个大包下载失败导致前面轻量的工具也白装了
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends \
+    build-essential default-jre-headless \
+    && rm -rf /var/lib/apt/lists/*
+
+# 4. 预装核心 Python 库
+RUN pip install --no-cache-dir \
+    psutil requests httpx pandas numpy openpyxl Pillow beautifulsoup4 lxml \
+    sqlalchemy redis pypdf python-docx python-pptx reportlab matplotlib seaborn pydantic jinja2
+
+# 5. 设置安全用户与工作目录
+RUN useradd -m -u 1000 agent
+USER agent
+WORKDIR /home/agent
+
+# 6. 环境变量配置
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV JAVA_HOME=/usr/lib/jvm/default-java
+ENV PATH="${JAVA_HOME}/bin:${PATH}"

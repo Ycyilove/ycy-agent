@@ -146,6 +146,31 @@ export default function TaskComposer() {
         return;
       }
 
+      // ✅ 关键修复：处理最终回答事件
+      if (event.type === 'answer') {
+        // 1. 更新任务的 lastAnswer 字段
+        dispatch({
+          type: 'SET_LAST_ANSWER',
+          id: taskId,
+          text: event.text,
+        });
+
+        // 2. 同时，为了确保 TimelineStep 能显示，我们也 Upsert 一个 answer step
+        // 如果后端已经发了 kind: "answer" 的 step 事件，这一步是幂等的
+        dispatch({
+          type: 'UPSERT_STEP',
+          taskId,
+          step: {
+            id: `${taskId}:final-answer`,
+            label: 'Agent 回复',
+            status: 'done',
+            kind: 'answer',
+            log: event.text, // 关键：把文本放进 log 里，让 TimelineStep 能读到
+          },
+        });
+        return;
+      }
+
       if (event.type === 'trash' && event.item) {
         dispatch({ type: 'ADD_TRASH', item: event.item });
         // ── 通知 TrashPanel 刷新 ──

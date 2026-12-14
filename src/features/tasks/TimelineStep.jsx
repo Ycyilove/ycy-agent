@@ -370,9 +370,10 @@ export default function TimelineStep({ step, taskId, isLast }) {
   const hasDetail = step.path || step.diff || step.log || step.approval;
 
   const approvalId = step.approval?.id;
-  const approvalResolved = Boolean(
-    approvalId && state.resolvedApprovalIds?.has(approvalId)
-  );
+  
+  // ✅ 关键修复：严格检查全局 resolved 集合
+  // 只要 ID 在 resolvedApprovalIds 里，无论 step.status 是什么，都视为已处理
+  const approvalResolved = Boolean(approvalId && state.resolvedApprovalIds.has(approvalId));
 
   if (step.kind === 'user') {
     return (
@@ -513,6 +514,8 @@ export default function TimelineStep({ step, taskId, isLast }) {
                 {step.log}
               </pre>
             )}
+            
+            {/* ✅ 修复点 1：增加 !approvalResolved 判断 */}
             {step.approval && !approvalResolved && (
               <ApprovalCard
                 approval={step.approval}
@@ -523,10 +526,8 @@ export default function TimelineStep({ step, taskId, isLast }) {
           </div>
         )}
 
-        {!expanded
-          && step.approval
-          && !approvalResolved
-          && step.status === 'waiting' && (
+        {/* ✅ 修复点 2：即使未展开，如果状态是 waiting 且未解决，也要显示卡片 */}
+        {!expanded && step.approval && !approvalResolved && (step.status === 'waiting' || step.status === 'waiting_approval') && (
           <div className="mt-2">
             <ApprovalCard
               approval={step.approval}

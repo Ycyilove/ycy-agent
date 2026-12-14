@@ -84,6 +84,20 @@ from tools.builtin.fs.memory_tools import (  # noqa: E402,F401
     remember_preference, recall_preferences_tool, clear_preferences_tool,
 )
 
+# ✅ 新增：系统管理工具
+from tools.builtin.sys_admin.process import list_processes as sys_list_processes, kill_process as sys_kill_process  # noqa: E402,F401
+from tools.builtin.sys_admin.package_mgr import install_python_package  # noqa: E402,F401
+
+# ✅ 新增：压缩解压工具
+from tools.builtin.archive.zip_tool import create_archive, extract_archive  # noqa: E402,F401
+
+# ✅ 新增：扩展数据库工具
+from tools.builtin.db_extra.sqlite import query_sqlite  # noqa: E402,F401
+# from tools.builtin.db_extra.redis_client import redis_get, redis_set  # noqa: E402,F401 (可选)
+
+# ✅ 新增：调试辅助工具
+from tools.builtin.debug.log_reader import read_log_tail  # noqa: E402,F401
+from tools.builtin.debug.net_diag import check_port, ping_host  # noqa: E402,F401
 
 def _register_sandbox_if_available() -> None:
     """沙箱后端不可用时撤销 run_python_code 注册（远程改进，路径已适配本地）。"""
@@ -174,5 +188,11 @@ __all__ = [
     'run_command',
     'remember_preference', 'recall_preferences_tool', 'clear_preferences_tool',
 
+    # ✅ 新增工具导出
+    'install_python_package',
+    'create_archive', 'extract_archive',
+    'query_sqlite',
+    'read_log_tail', 'check_port', 'ping_host',
+    
     'load_all_tools',
 ]

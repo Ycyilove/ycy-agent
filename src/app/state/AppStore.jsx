@@ -117,6 +117,19 @@ function reducer(state, action) {
       };
     }
 
+    // ✅ 新增：专门用于更新最终回复的 Action
+    case 'SET_LAST_ANSWER': {
+      const task = state.tasks[action.id];
+      if (!task) return state;
+      return {
+        ...state,
+        tasks: {
+          ...state.tasks,
+          [action.id]: { ...task, lastAnswer: action.text },
+        },
+      };
+    }
+
     case 'DELETE_TASK': {
       const task = state.tasks[action.id];
       if (!task) return state;
@@ -222,6 +235,9 @@ function reducer(state, action) {
 
       const newTasks = { ...state.tasks };
       const taskIds = [];
+      
+      // ✅ 关键修复：在 hydration 阶段，不要立即标记为 interrupted
+      // 而是让后续的逻辑去判断是否有 pending approval
       for (const task of tasks) {
         newTasks[task.id] = task;
         taskIds.push(task.id);
@@ -423,24 +439,32 @@ export function AppProvider({ children }) {
     }
   }, []);
 
-    // 页面重载后，对 running/waiting 任务重建 SSE 连接。
-  // 复用 streamAgentTask 但传空 message？不行——后端会创建新任务。
-  // 正确做法：后端需要一个"订阅已有任务"的端点，或用同一 task_id 重新 POST。
-  // 当前后端不支持订阅，先做"标记为断连"的降级：把 running 任务显示为 interrupted。
+  // ✅ 关键修复：智能标记中断任务
+  // 只有当任务处于 running/waiting 状态，且**没有**待处理的审批时，才标记为 interrupted。
+  // 如果有待处理审批，保持 waiting 状态，让 UI 渲染审批框。
   const markInterruptedTasks = useCallback((tasks) => {
     for (const task of tasks) {
       if (task.status === 'running' || task.status === 'waiting') {
-        dispatch({
-          type: 'UPDATE_TASK',
-          id: task.id,
-          patch: {
-            status: 'interrupted',
-            interruptedAt: Date.now(),
-          },
-        });
+        // 检查是否有未解决的审批
+        const hasPendingApproval = task.steps?.some(
+          step => step.status === 'waiting' && step.approval && !state.resolvedApprovalIds.has(step.approval.id)
+        );
+
+        if (!hasPendingApproval) {
+          dispatch({
+            type: 'UPDATE_TASK',
+            id: task.id,
+            patch: {
+              status: 'interrupted',
+              interruptedAt: Date.now(),
+            },
+          });
+        } else {
+          console.log(`[dsh][hydrate] Task ${task.id} has pending approval, keeping status as ${task.status}`);
+        }
       }
     }
-  }, []);
+  }, [state.resolvedApprovalIds]);
 
   // activeSessionId 变化时拉取该会话的任务
   useEffect(() => {
@@ -465,15 +489,17 @@ export function AppProvider({ children }) {
           taskCount: tasks.length,
         });
         dispatch({ type: 'HYDRATE_TASKS', sessionId, tasks });
-        // 后端已断开的 running/waiting 任务标为 interrupted，
-        // 提示用户"任务已中断，可重新发起"。
-        markInterruptedTasks(tasks);
+        
+        // 延迟一点执行标记，确保 state 已更新
+        setTimeout(() => {
+            markInterruptedTasks(tasks);
+        }, 100);
       })
       .catch((error) => {
         console.warn('[dsh][hydrate] 拉取任务失败', { sessionId, error });
         hydratedSessionsRef.current.delete(sessionId);
       });
-  }, [state.activeSessionId, state.sessions]);
+  }, [state.activeSessionId, state.sessions, markInterruptedTasks]);
 
   return (
     <AppContext.Provider

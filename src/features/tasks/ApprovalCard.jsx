@@ -54,6 +54,28 @@ export default function ApprovalCard({ approval, taskId, stepId }) {
         sessionId,
       );
       for await (const event of stream.events()) {
+        
+        // ✅ 新增：处理最终回答事件
+        if (event.type === 'answer') {
+          dispatch({
+            type: 'SET_LAST_ANSWER', // 确保你的 reducer 支持这个 action
+            id: currentTaskId,
+            text: event.text,
+          });
+          // 同时也 Upsert 一个 step，确保 TimelineStep 能渲染
+          dispatch({
+            type: 'UPSERT_STEP',
+            taskId: currentTaskId,
+            step: {
+              id: `${currentTaskId}:approval-final-answer`,
+              label: 'Agent 回复',
+              status: 'done',
+              kind: 'answer',
+              log: event.text,
+            },
+          });
+        }
+
         if (event.type === 'step' && event.step) {
           dispatch({ type: 'UPSERT_STEP', taskId: currentTaskId, step: event.step });
         } else if (event.type === 'file_log' && event.entry) {

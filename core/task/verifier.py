@@ -109,22 +109,33 @@ _AUDIT_PROMPT = """你是任务完成度审计员。判断 Agent 是否真正完
 
 
 def _extract_json(text: str) -> Optional[dict]:
-    """从 LLM 输出里提取 JSON（兼容 ```json 包裹 / 前后废话）。"""
-    if not text:
+    if not text or not text.strip():
         return None
-    m = re.search(r"\{[^{}]*\}", text, flags=re.S)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
+    
+    # 1. 预处理：去掉 markdown 代码块标记
+    clean_text = text.strip()
+    if clean_text.startswith("```json"):
+        clean_text = clean_text[7:]
+    if clean_text.endswith("```"):
+        clean_text = clean_text[:-3]
+    clean_text = clean_text.strip()
+
+    # 2. 尝试直接解析
     try:
-        obj = json.loads(text.strip())
+        obj = json.loads(clean_text)
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
-        return None
+        pass
+
+    # 3. 尝试提取第一个 {...}
+    match = re.search(r'\{.*\}', clean_text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+            
+    return None
 
 
 class LLMCompletionVerifier:
@@ -169,22 +180,44 @@ class LLMCompletionVerifier:
             ledger_text = ctx.ledger.render(max_tokens=600) if getattr(ctx, "ledger", None) else ""
         except Exception:
             ledger_text = ""
+
         prompt = _AUDIT_PROMPT.format(
             goal=(goal or "")[:500],
             answer=(answer or "")[:2000],
             ledger=ledger_text or "(无)",
         )
+
         try:
             llm = self._llm_provider() if callable(self._llm_provider) else self._llm_provider
-            resp = await asyncio.to_thread(
-                llm.generate, [{"role": "user", "content": prompt}],
-            )
+            
+            # 记录发送前的 Prompt 长度，排查是否过长
+            logger.debug("[verifier] Audit prompt length: %d", len(prompt))
+            
+            resp = await asyncio.to_thread(llm.generate, [{"role": "user", "content": prompt}])
+            
+            # 详细记录原始响应结构
+            logger.debug("[verifier] Raw LLM response type: %s, keys: %s", type(resp), resp.keys() if isinstance(resp, dict) else 'N/A')
+            
             msg = resp.get("message", {}) if isinstance(resp, dict) else {}
-            raw = msg.get("content") or ""
+            raw = msg.get("content") if isinstance(msg, dict) else ""
+            raw = raw or ""
+            
+            # 关键：如果 raw 为空，记录更多上下文
+            if not raw.strip():
+                logger.warning(
+                    "[verifier] LLM returned EMPTY content. Full response: %r", 
+                    resp
+                )
+                return det_ok, det_reason
+
             obj = _extract_json(raw)
             if obj is None:
-                logger.warning("[verifier] LLM audit output unparsable: %r", raw[:200])
+                logger.warning(
+                    "[verifier] LLM audit output unparsable. Raw content (%d chars): %r", 
+                    len(raw), raw[:300]
+                )
                 return det_ok, det_reason
+            
             passed = bool(obj.get("passed", True))
             reason = str(obj.get("reason", ""))[:200]
             logger.info("[verifier] LLM audit passed=%s reason=%s", passed, reason)

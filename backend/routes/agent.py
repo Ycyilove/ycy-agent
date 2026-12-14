@@ -95,7 +95,6 @@ def create_agent_router(
         parsed_workspace_raw = _parse_json_list(workspace, 'workspace')
         parsed_auto_discover = _parse_bool(auto_discover_mcp, default=False)
 
-        # ── workspace：用户在 UI 选的绝对路径，原样接受 ──
         parsed_workspace = _resolve_workspace_paths(
             [str(p) for p in parsed_workspace_raw]
         )
@@ -108,18 +107,45 @@ def create_agent_router(
                 'content': await upload.read(),
             })
 
-        stream = task_service_provider().stream_task(
-            task_id=task_id,
-            message=message,
-            history=parsed_history,
-            mode=mode,
-            workspace=parsed_workspace,
-            session_id=session_id,
-            auto_discover_mcp=parsed_auto_discover,
-            attachments=attachments,
-        )
+        # --- 关键修改开始：包装生成器以捕获异常 ---
+        async def safe_stream_generator():
+            # 关键：在这里显式开启 Turn Context，确保它覆盖整个流过程
+            from infra.debug_log.llm import begin_turn, end_turn
+            
+            # 尝试开始一个 Turn，如果已经开始了则跳过
+            ctx = begin_turn(
+                session_id=session_id, 
+                task_id=task_id, 
+                question=message[:100]
+            )
+            
+            try:
+                stream = task_service_provider().stream_task(
+                    task_id=task_id,
+                    message=message,
+                    history=parsed_history,
+                    mode=mode,
+                    workspace=parsed_workspace,
+                    session_id=session_id,
+                    auto_discover_mcp=parsed_auto_discover,
+                    attachments=attachments,
+                )
+                
+                async for event in stream:
+                    yield event
+                    
+            except Exception as e:
+                logger.exception(f"[SSE] Critical error in task stream")
+                error_payload = {
+                    "type": "error",
+                    "message": f"任务执行中断: {str(e)}",
+                    "code": "stream_crashed"
+                }
+                yield f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n"
+        # --- 关键修改结束 ---
+
         return StreamingResponse(
-            with_sse_done(stream, is_disconnected=request.is_disconnected),
+            with_sse_done(safe_stream_generator(), is_disconnected=request.is_disconnected),
             media_type='text/event-stream',
             headers={
                 'Cache-Control': 'no-cache',
@@ -127,7 +153,7 @@ def create_agent_router(
                 'X-Accel-Buffering': 'no',
             },
         )
-
+    
     @router.post('/api/agent/tasks/{task_id}/approve')
     async def approve_agent_task(
         request: Request,
